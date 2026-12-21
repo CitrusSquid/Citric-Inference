@@ -15,7 +15,7 @@ import './rulith-theme.css'
 // downloads from the page (a code block's button, a table's CSV) go through the app: see downloads.ts
 import './downloads'
 import { useModelStore } from './store'
-import { trayState } from './tray'
+import { startupModel, trayState } from './tray'
 
 // Mounted once at the root. Polls the manager, and keeps the chat side of Jan pointed at it.
 //
@@ -94,12 +94,15 @@ export function StrixLlamaSync() {
 
   useEffect(() => {
     if (!status || autoloadTried) return
+    if (IS_TAURI && getCurrentWebviewWindow().label !== 'main') return
     autoloadTried = true
-    const last = localStorage.getItem(LAST_MODEL_KEY)
-    // only a clean start: not over a running server, not straight into a load that just failed
-    if (!autoloadEnabled() || !last || status.identity || status.failure || !status.runtime_available) return
-    request('start', { id: last }).then(() => refresh(), () => { /* a model that is gone: the welcome screen shows the choice */ })
-  }, [status, refresh])
+    const last = startupModel(status, autoloadEnabled(), localStorage.getItem(LAST_MODEL_KEY))
+    if (!last || busy) return
+    void request('start', { id: last }).catch(error => {
+      useModelStore.setState({ error: String(error) })
+      toast.error(t('strixllama:notice.loadFailed'))
+    }).finally(() => refresh())
+  }, [status, refresh, busy, t])
 
   useEffect(() => {
     const state = serverState(status)

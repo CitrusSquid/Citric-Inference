@@ -4,7 +4,17 @@ import { registerHooks } from 'node:module'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { trayState } from '../tray.ts'
+import { startupModel, trayState } from '../tray.ts'
+
+test('startup restores only an opted-in last model on a clean start, independent of visibility', () => {
+  const status = { runtime_available: true }
+  assert.equal(startupModel(status, true, 'last'), 'last')
+  assert.equal(startupModel(status, false, 'last'), null)
+  assert.equal(startupModel(status, true, null), null)
+  for (const change of [{ identity: {} }, { failure: 'oom' }, { runtime_available: false }]) {
+    assert.equal(startupModel({ ...status, ...change }, true, 'last'), null)
+  }
+})
 
 const ready = { status: 'ready', identity: { pid: 123 } }
 const loading = { status: 'loading', identity: ready.identity }

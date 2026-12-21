@@ -6,9 +6,9 @@ The fork ([rulith-dev/llama.cpp](https://github.com/rulith-dev/llama.cpp/tree/ru
 upstream [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) into its history, and the recipe in this
 directory turns clean upstream at the pinned revision into the fork's tree, byte for byte:
 
-- `files/` - whole files, laid down first: the 62 the fork adds, and the 14 upstream files it rewrites more than it
+- `files/` - whole files, laid down first: the files the fork adds, and the upstream files it rewrites more than it
   keeps (a script of hunks would be no easier to read than the file);
-- `apply_<area>.py` - the fork's edits to the other 107 upstream files, one generated script per area (`docs`,
+- `apply_<area>.py` - the fork's edits to the other upstream files, one generated script per area (`docs`,
   `common`, `python`, `ggml`, `ggml_cuda`, `llama`, `models`, `tests`, `tools`, `server`); each file belongs to exactly
   one script, so their order does not matter;
 - `../bootstrap/UPSTREAM.json` - the pinned upstream revision, each modified file's upstream git blob and SHA-256,
@@ -23,6 +23,23 @@ The reasons for each change are not in the generated scripts. They are in `histo
 to 0.6.4 (`pwilkin/llama.cpp` @ `f5daaa3`), one per change with its measurements, in the order of
 `history/PATCH_ORDER.py`, and below. Those scripts no longer apply to the current base. Changes since then are
 recorded here.
+
+### 0.10.0 engine changes on top of fork `a789d3064`
+
+- Mistral 5 Nano Preview: the MXFP4 experts, recurrent layers and residual streams, image input and drafting from
+  the model's own prediction head.
+- Meta Muse Glimmer 1.5 30B: the text model, image input and optional DFlash drafter. Text read-in uses the wider
+  calculation from 512 rows, with a default micro-batch of 2,048. `GLIM_BLAS=0` keeps the earlier calculation.
+- `tools/server/server-common.cpp`: issue #41. On Qwen4-35B-A3B a request with a reasoning effort other than off / none
+  and no `enable_thinking` of its own thinks: on a launch with thinking off it carried the launch's
+  `enable_thinking=false` together with the request's level, and the model's template refused the two (HTTP 400).
+- `tools/server/server-context.cpp`: issue #28. A child slot of an `n_cmpl > 1` request (state `wait_other`) whose parent
+  task is in no busy slot any more is released with an error. A parent that left its slot (an error, a cancel of its own
+  id) never woke its children, and `GET /slots` reported them `is_processing` for good - which held every unload for its
+  120 s drain and ended it `engine_busy`. Parent and children enter their slots in one step and the children leave
+  `wait_other` before the parent can finish, so a child that still waits on a running parent is never released.
+- `src/llama-lazy-reader.h`: issue #29. A failed staging allocation releases the announced rows so a waiting read
+  can fall back to gathering them itself.
 
 ### 0.9.0: Qwen4-35B-A3B (fork `a789d3064`)
 
