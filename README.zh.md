@@ -1,13 +1,17 @@
-# Rulith Inference
+# Citric Inference
 
 在一台 AMD Strix Halo 电脑上，通过 Windows 本地运行 Qwen4-35B-A3B、Qwen3.8-Flash-Next、Mistral 5 Nano 和 Muse Glimmer 1.5。
 
-Rulith Inference 是一个桌面应用加本地服务器，在 **Ryzen AI Max+ 395**（Radeon 8060S，gfx1151，128 GB 统一内存）上运行
+> **分叉说明：** Citric Inference 是 [Rulith](https://rulith.ai)（Victor Shaw）开发的
+> [Rulith Inference](https://github.com/rulith-dev/rulith-inference) 的社区分叉，最初基于 `v0.9.0` 创建，并合并了上游至
+> `v0.10.0` 的改动。本项目**已移除 Rulith Brain**，专注于纯粹的本地推理，并包含针对模型管理器缺失路径错误处理的修复。
+
+Citric Inference 是一个桌面应用加本地服务器，在 **Ryzen AI Max+ 395**（Radeon 8060S，gfx1151，128 GB 统一内存）上运行
 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next**（总参数 125B，每个 token 激活 6B）、**Mistral 5 Nano Preview**（总参数 95B，每个 token 激活 7B）
 和 **Meta Muse Glimmer 1.5 30B**。一个安装包包含全部运行环境；应用自己下载模型，供它自带的聊天窗口
 和任何兼容 OpenAI 或 Anthropic 接口的客户端使用，包括编程智能体。底层是 llama.cpp，为这块 GPU 和这些模型改了 217 个文件。
 
-*[English](README.md)* · *原名 Strix Llama*
+*[English](README.md)* · *分叉自 [Rulith Inference](https://github.com/rulith-dev/rulith-inference)（原名 Strix Llama）*
 
 ## 速度
 
@@ -38,8 +42,8 @@ Qwen3.8-Flash-Next 在目标机器上的实测数据，使用 Rulith Inference 0
 
 ## 开始使用
 
-1. **安装。** 从 [Releases 页面](https://github.com/rulith-dev/rulith-inference/releases) 下载
-   `Rulith-Inference_<版本>_x64-setup.exe` 并运行。不需要 Python、ROCm 或编译工具：运行环境都在里面。之后应用会自动更新，
+1. **安装。** 从 [Releases 页面](https://github.com/CitrusSquid/Citric-Inference/releases) 下载
+   `Citric-Inference_<版本>_x64-setup.exe` 并运行。不需要 Python、ROCm 或编译工具：运行环境都在里面。之后应用会自动更新，
    只安装签名校验通过的更新。
 2. **设置 GPU 显存**：在 BIOS 里设为 64 GB 或 96 GB（选项通常叫 *UMA frame buffer size* 之类）。64 GB 时放不下的专家
    留在系统内存里，读取速度相同。
@@ -81,7 +85,7 @@ Qwen3.8-Flash-Next 在目标机器上的实测数据，使用 Rulith Inference 0
 
 EXL3 文件是 turboderp 的量化，为本引擎重新打包：
 [Rulith/Qwen3.8-Flash-Next-Rulith-EXL3-GGUF](https://huggingface.co/Rulith/Qwen3.8-Flash-Next-Rulith-EXL3-GGUF)，
-带自己的 MTP 草稿，只能在 Rulith Inference 里加载。UD 文件来自
+带自己的 MTP 草稿，只能在 Citric Inference / Rulith Inference 里加载。UD 文件来自
 [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)。NVIDIA Nemotron 3.5 Super（120B-A12B，Q4_K_M）也能加载，
 支持图像输入和它自己的 MTP 层。Qwen3.6-35B-A3B（0.6.11 起；下载页里的 Unsloth UD-Q4_K_XL MTP 文件，22.9 GB）在 64 GB
 设置下整个放在 GPU 上，支持图像输入和它自己的 MTP 层：单个对话关 MTP 每秒 56-58 个 token，开 MTP 73-76 个，4K 提示词
@@ -105,7 +109,7 @@ model = "Qwen3.8-Flash-Next-EXL3-4.05bpw"
 model_provider = "rulith"
 
 [model_providers.rulith]
-name = "Rulith Inference"
+name = "Citric Inference"
 base_url = "http://127.0.0.1:8080/v1"
 wire_api = "responses"
 # env_key = "RULITH_API_KEY"   # 服务器设了 API 密钥时
@@ -173,14 +177,15 @@ docs/               getting-started · install · engine · results · measuring
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。第三方署名见 [NOTICE.md](NOTICE.md)：本项目为 [llama.cpp](https://github.com/ggml-org/llama.cpp)
-（MIT）打补丁，部分解码内核改编自 Apache-2.0 代码（其许可随安装附在 `runtime\licenses`），应用构建在
-[Jan](https://github.com/menloresearch/jan)（Apache-2.0）之上。
+MIT，见 [LICENSE](LICENSE)。本项目是 [Rulith Inference](https://github.com/rulith-dev/rulith-inference)（MIT，
+Copyright (c) 2026 Victor Shaw / Rulith）的分叉。第三方署名见 [NOTICE.md](NOTICE.md)：本项目为
+[llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT）打补丁，部分解码内核改编自 Apache-2.0 代码（其许可随安装附在
+`runtime\licenses`），应用构建在 [Jan](https://github.com/menloresearch/jan)（Apache-2.0）之上。
 
-如果这些补丁对你的项目有用，请在致谢中注明 Rulith Inference 并附上[本仓库](https://github.com/rulith-dev/rulith-inference)
-的链接。这是请求，不是许可条件。
+原始引擎、补丁及桌面端集成归功于 Rulith Inference（[rulith-dev/rulith-inference](https://github.com/rulith-dev/rulith-inference)）。
 
 ---
 
-Rulith Inference 由 [Rulith](https://rulith.ai) 制作：面向 AI 智能体的可验证执行基础设施。
-问题、想法与帮助：[Rulith 社区讨论区](https://github.com/rulith-dev/community/discussions)。
+Citric Inference 维护于 [CitrusSquid/Citric-Inference](https://github.com/CitrusSquid/Citric-Inference)，是移除 Rulith Brain 后的
+[Rulith Inference](https://github.com/rulith-dev/rulith-inference) 分叉（上游由 [Rulith](https://rulith.ai) 制作）。
+本分叉的问题与反馈：[Citric Inference Issues](https://github.com/CitrusSquid/Citric-Inference/issues)。

@@ -51,7 +51,7 @@ fn message<'a>(locale: &'a Value, key: &str) -> &'a str {
 
 fn notify_hidden(app: &AppHandle, body: &str) -> windows::core::Result<()> {
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from("<toast><visual><binding template=\"ToastGeneric\"><text>Rulith Inference</text><text/></binding></visual></toast>"))?;
+    xml.LoadXml(&HSTRING::from("<toast><visual><binding template=\"ToastGeneric\"><text>Citric Inference</text><text/></binding></visual></toast>"))?;
     let text = xml.GetElementsByTagName(&HSTRING::from("text"))?.Item(1)?;
     text.AppendChild(&xml.CreateTextNode(&HSTRING::from(body))?)?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&*app.config().identifier))?
@@ -111,7 +111,7 @@ pub fn bind_menu(app: &AppHandle, open: MenuItem<Wry>, unload: MenuItem<Wry>, qu
         let _ = unload.set_text(message(locale, "unload"));
         let _ = unload.set_enabled(state.enabled);
         if let Some(tray) = handle.tray_by_id("tray") {
-            let _ = tray.set_tooltip(Some(format!("Rulith Inference · {phase}")));
+            let _ = tray.set_tooltip(Some(format!("Citric Inference · {phase}")));
         }
     });
 }

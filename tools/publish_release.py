@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-REPO = 'rulith-dev/rulith-inference'
+REPO = 'CitrusSquid/Citric-Inference'
 
 
 def credential():

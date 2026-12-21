@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Questions, ideas and help
-    url: https://github.com/rulith-dev/community/discussions
-    about: Ask in the Rulith community discussions; use issues for bugs.
+  - name: Citric Inference repository
+    url: https://github.com/CitrusSquid/Citric-Inference
+    about: Issues and source for this fork of rulith-dev/rulith-inference.
+  - name: Upstream Rulith Inference
+    url: https://github.com/rulith-dev/rulith-inference
+    about: Original upstream project (MIT, Copyright (c) 2026 Victor Shaw / Rulith).

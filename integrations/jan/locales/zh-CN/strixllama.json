@@ -2,10 +2,10 @@
   "tray": {
     "closeToTray": "关闭窗口时在系统托盘中继续运行",
     "startInTray": "启动时进入系统托盘",
-    "show": "显示 Rulith Inference",
+    "show": "显示 Citric Inference",
     "unload": "卸载模型",
     "quit": "退出",
-    "notice": "Rulith Inference 已移至系统托盘并继续提供服务。要停止服务，请在托盘菜单中选择“退出”。",
+    "notice": "Citric Inference 已移至系统托盘并继续提供服务。要停止服务，请在托盘菜单中选择“退出”。",
     "checking": "正在检查引擎状态",
     "unavailable": "管理器不可用",
     "failed": "引擎出错",
@@ -27,7 +27,7 @@
     "banner": "{{time}} Windows 内存不足，正在生成的回答被中止（{{count}} 个）。",
     "toast": "Windows 内存不足：正在生成的回答被中止"
   },
-  "runtimeMissing": "这个安装里缺少模型运行库。重新安装 Rulith Inference 即可恢复。",
+  "runtimeMissing": "这个安装里缺少模型运行库。重新安装 Citric Inference 即可恢复。",
   "state": {
     "ready": "运行中",
     "loading": "加载中",
@@ -52,10 +52,10 @@
     "switchNote": "会先卸载当前加载的模型",
     "update": "新版本",
     "updating": "正在更新 {{pct}}%",
-    "updateTitle": "Rulith Inference {{version}} 可以更新了"
+    "updateTitle": "Citric Inference {{version}} 可以更新了"
   },
   "footer": {
-    "madeBy": "Rulith 出品",
+    "madeBy": "基于 Rulith Inference 修改",
     "source": "源代码",
     "guide": "使用指南",
     "licenses": "许可"
@@ -103,7 +103,7 @@
     "tokens": "token"
   },
   "welcome": {
-    "title": "欢迎使用 Rulith Inference",
+    "title": "欢迎使用 Citric Inference",
     "subtitle": "在 Ryzen AI Max 上本地运行 Qwen4-35B-A3B 和 Qwen3.8 Flash Next。",
     "searching": "正在查找模型文件…",
     "noModelTitle": "没有找到模型文件",
@@ -127,7 +127,7 @@
     "kindProjection": "视觉投影",
     "kindAll": "全部文件",
     "folders": "模型文件夹",
-    "foldersHelp": "Rulith Inference 在这些文件夹里查找 GGUF 文件，只读取，不会改动任何文件。",
+    "foldersHelp": "Citric Inference 在这些文件夹里查找 GGUF 文件，只读取，不会改动任何文件。",
     "foldersSave": "保存并扫描",
     "foldersSaved": "模型文件夹已保存",
     "removeFolder": "移除文件夹",
@@ -257,7 +257,7 @@
     },
     "startup": {
       "title": "启动",
-      "autoload": "启动 Rulith Inference 时自动加载模型",
+      "autoload": "启动 Citric Inference 时自动加载模型",
       "autoloadHelp": "默认关闭。开启后，应用启动时会按已保存的设置加载上次使用的模型，即使启动时进入系统托盘也一样。"
     },
     "network": {
@@ -270,7 +270,7 @@
       "lanInfo": "默认关闭：服务器只监听 127.0.0.1，只有这台电脑能连。打开后监听这台电脑的所有地址（0.0.0.0），局域网里的手机、笔记本和其他电脑都能把它当作 OpenAI 兼容接口发请求。请同时设置 API 密钥，只回应知道密钥的客户端。下次加载模型时生效。",
       "endpoints": "其他设备使用：",
       "noAddress": "没能读到这台电脑的网络地址；其他设备用它的 IP 地址加端口 {{port}} 访问。",
-      "firewall": "服务器第一次在网络上监听时，Windows 可能会询问是否允许 llama-server 通过防火墙：在专用网络上允许即可。Rulith Inference 不会自己改动防火墙设置。",
+      "firewall": "服务器第一次在网络上监听时，Windows 可能会询问是否允许 llama-server 通过防火墙：在专用网络上允许即可。Citric Inference 不会自己改动防火墙设置。",
       "noKey": "没有 API 密钥时，局域网里的任何人都能使用这个模型。请在下面设置一个。",
       "apiKey": "API 密钥",
       "apiKeyHelp": "可选。请求须以“Authorization: Bearer <密钥>”发送；这里的聊天会自动带上",
@@ -460,7 +460,7 @@
   "dl": {
     "jobs": "下载任务",
     "recommended": "推荐模型",
-    "recommendedHint": "经 Rulith Inference 测试：我们公布的数据就是用这些文件测的。",
+    "recommendedHint": "经 Citric Inference 测试：我们公布的数据就是用这些文件测的。",
     "reading": "正在读取模型目录…",
     "license": "许可证",
     "caps": {
@@ -485,13 +485,13 @@
     "allPresent": "所有文件都已在模型库",
     "download": "下载…",
     "fromRepo": "从仓库下载",
-    "repoHint": "粘贴 Hugging Face 或 hf-mirror 的链接，或 owner/repo，列出其中的 GGUF 文件。其他仓库的模型未经 Rulith 测试：可以试用，能用就用。",
+    "repoHint": "粘贴 Hugging Face 或 hf-mirror 的链接，或 owner/repo，列出其中的 GGUF 文件。其他仓库的模型未在 Citric Inference 中测试：可以试用，能用就用。",
     "repoLabel": "仓库",
     "repoPlaceholder": "https://huggingface.co/owner/repo，或 owner/repo",
     "list": "列出文件",
     "listFrom": "读取来源",
     "commit": "提交 {{commit}}",
-    "notTested": "未经 Rulith 测试",
+    "notTested": "未在 Citric Inference 中测试",
     "repoModels": "仓库中的模型",
     "incomplete": "缺少部分文件",
     "start": {
@@ -551,7 +551,7 @@
     "browse": "找模型",
     "searchLabel": "搜索模型",
     "searchPlaceholder": "搜索 Hugging Face，或粘贴仓库链接",
-    "searchHint": "搜索的是 Hugging Face 上的 GGUF 仓库，按下载量排序。Rulith Inference 有专门内核的文件会标“已调优”；其他仓库未经 Rulith 测试，可以试用，好用就留下。",
+    "searchHint": "搜索的是 Hugging Face 上的 GGUF 仓库，按下载量排序。Citric Inference 有专门内核的文件会标“已调优”；其他仓库未在 Citric Inference 中测试，可以试用，好用就留下。",
     "picks": "推荐",
     "textTested": "已实测 8K 文本",
     "tested": "已测试",
@@ -563,7 +563,7 @@
     "options": "下载选项",
     "companions": "配套文件",
     "tuned": "已调优",
-    "tunedHint": "Rulith Inference 为这个文件准备了专门的 GPU 内核",
+    "tunedHint": "Citric Inference 为这个文件准备了专门的 GPU 内核",
     "readme": "模型卡",
     "readmeNone": "这个仓库没有模型卡。",
     "readmeLoading": "正在读取模型卡…",

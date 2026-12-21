@@ -1,14 +1,19 @@
-# Rulith Inference
+# Citric Inference
 
 Run Qwen4-35B-A3B, Qwen3.8-Flash-Next, Mistral 5 Nano and Muse Glimmer 1.5 on one Windows PC with AMD Strix Halo.
 
-Rulith Inference is a desktop app and a local server for **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** (125B parameters, 6B
+> **Fork notice:** Citric Inference is a community fork of [Rulith Inference](https://github.com/rulith-dev/rulith-inference)
+> by [Rulith](https://rulith.ai) (Victor Shaw), originally forked from `v0.9.0` with upstream changes through `v0.10.0`
+> merged. **Rulith Brain has been removed** so this fork focuses purely on local inference, and it includes fixes for
+> missing-path error handling in the model manager.
+
+Citric Inference is a desktop app and a local server for **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** (125B parameters, 6B
 active per token), **Mistral 5 Nano Preview** (95B parameters, 7B active per token) and **Meta Muse Glimmer 1.5 30B**
 on the **Ryzen AI Max+ 395** (Radeon 8060S, gfx1151, 128 GB unified memory). One installer carries everything; the
 app downloads the model itself and serves it to its own chat window and to any OpenAI- or Anthropic-compatible
 client, coding agents included. Underneath is llama.cpp with 217 files changed for this GPU and these models.
 
-*[中文说明](README.zh.md)* · *formerly Strix Llama*
+*[中文说明](README.zh.md)* · *fork of [Rulith Inference](https://github.com/rulith-dev/rulith-inference) (formerly Strix Llama)*
 
 ## Speed
 
@@ -41,8 +46,8 @@ measured itself wrong.
 
 ## Get started
 
-1. **Install.** Download `Rulith-Inference_<version>_x64-setup.exe` from the
-   [releases page](https://github.com/rulith-dev/rulith-inference/releases) and run it. No Python, ROCm or build tools:
+1. **Install.** Download `Citric-Inference_<version>_x64-setup.exe` from the
+   [releases page](https://github.com/CitrusSquid/Citric-Inference/releases) and run it. No Python, ROCm or build tools:
    the runtime is inside. The app updates itself from then on, and only installs an update whose signature verifies.
 2. **Set the GPU memory** in the BIOS to 64 GB or 96 GB (*UMA frame buffer size* or similar). At 64 GB the experts
    that do not fit are kept in system memory and read at the same speed.
@@ -97,7 +102,7 @@ acceptance in brackets), and reading a 16.9K-token prompt (0.6.8, 64 GB setting;
 
 The EXL3 files are turboderp's quantization repacked for this engine:
 [Rulith/Qwen3.8-Flash-Next-Rulith-EXL3-GGUF](https://huggingface.co/Rulith/Qwen3.8-Flash-Next-Rulith-EXL3-GGUF), with
-their own MTP draft; they load only in Rulith Inference. The UD files are
+their own MTP draft; they load only in Citric Inference / Rulith Inference. The UD files are
 [Unsloth's](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF). NVIDIA Nemotron 3.5 Super (120B-A12B, Q4_K_M)
 loads too, with image input and its own MTP layer. Qwen3.6-35B-A3B (since 0.6.11; Unsloth's UD-Q4_K_XL MTP file,
 22.9 GB, in the Downloads page) loads whole on the 64 GB setting, with image input and its own MTP layer: one
@@ -124,7 +129,7 @@ model = "Qwen3.8-Flash-Next-EXL3-4.05bpw"
 model_provider = "rulith"
 
 [model_providers.rulith]
-name = "Rulith Inference"
+name = "Citric Inference"
 base_url = "http://127.0.0.1:8080/v1"
 wire_api = "responses"
 # env_key = "RULITH_API_KEY"   # when the server has an API key
@@ -200,15 +205,18 @@ docs/               getting-started · install · engine · results · measuring
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). Third-party attribution in [NOTICE.md](NOTICE.md): this patches
+MIT, see [LICENSE](LICENSE). This project is a fork of
+[Rulith Inference](https://github.com/rulith-dev/rulith-inference) (MIT, Copyright (c) 2026 Victor Shaw / Rulith).
+Third-party attribution is in [NOTICE.md](NOTICE.md): this patches
 [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), parts of the decode kernels adapt Apache-2.0 code whose
 licence ships in the install's `runtime\licenses`, and the app is built on [Jan](https://github.com/menloresearch/jan)
 (Apache-2.0).
 
-If this is useful in your project, please credit Rulith Inference with a link to
-[this repository](https://github.com/rulith-dev/rulith-inference). That is a request, not a condition of the licence.
+Credit for the original engine, patches, and desktop integration goes to Rulith Inference
+([rulith-dev/rulith-inference](https://github.com/rulith-dev/rulith-inference)).
 
 ---
 
-Rulith Inference is made by [Rulith](https://rulith.ai): verifiable execution infrastructure for AI agents.
-Questions, ideas and help: the [Rulith community discussions](https://github.com/rulith-dev/community/discussions).
+Citric Inference is maintained at [CitrusSquid/Citric-Inference](https://github.com/CitrusSquid/Citric-Inference) as a
+Rulith Brain-free fork of [Rulith Inference](https://github.com/rulith-dev/rulith-inference) by [Rulith](https://rulith.ai).
+Issues and feedback for this fork: [Citric Inference issues](https://github.com/CitrusSquid/Citric-Inference/issues).

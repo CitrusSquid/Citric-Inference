@@ -1,8 +1,8 @@
 """Write latest.json, the file the app's updater reads, for a signed release build.
 
-    python tools/make_update_manifest.py dist/Rulith-Inference_0.3.6_x64-setup.exe --notes dist/release-notes-v0.3.6.md
+    python tools/make_update_manifest.py dist/Citric-Inference_0.10.0_x64-setup.exe --notes dist/release-notes-v0.10.0.md
 
-The app checks https://github.com/rulith-dev/rulith-inference/releases/latest/download/latest.json (the
+The app checks https://github.com/CitrusSquid/Citric-Inference/releases/latest/download/latest.json (the
 endpoint integrations/jan/apply.py configures; releases up to 0.3.5 check the old name, rulith-dev/strixllama,
 which GitHub redirects), so this file is uploaded with every release, next to the setup it
 names. The setup's signature comes from the .sig file Tauri writes beside it when the build is signed
@@ -22,7 +22,7 @@ import re
 import sys
 from pathlib import Path
 
-REPO = 'rulith-dev/rulith-inference'
+REPO = 'CitrusSquid/Citric-Inference'
 
 
 def main():

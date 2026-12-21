@@ -2,10 +2,10 @@
   "tray": {
     "closeToTray": "Keep running in the tray when the window is closed",
     "startInTray": "Start in the tray",
-    "show": "Show Rulith Inference",
+    "show": "Show Citric Inference",
     "unload": "Unload model",
     "quit": "Quit",
-    "notice": "Rulith Inference keeps serving in the tray. Choose Quit from its menu to stop.",
+    "notice": "Citric Inference keeps serving in the tray. Choose Quit from its menu to stop.",
     "checking": "Checking engine status",
     "unavailable": "Manager unavailable",
     "failed": "Engine error",
@@ -27,7 +27,7 @@
     "banner": "At {{time}} Windows ran out of memory and the answers being generated were stopped ({{count}}).",
     "toast": "Windows ran out of memory: the answers being generated were stopped"
   },
-  "runtimeMissing": "The model runtime is missing from this installation. Reinstall Rulith Inference to restore it.",
+  "runtimeMissing": "The model runtime is missing from this installation. Reinstall Citric Inference to restore it.",
   "state": {
     "ready": "Running",
     "loading": "Loading",
@@ -52,10 +52,10 @@
     "switchNote": "The loaded model is unloaded first",
     "update": "New version",
     "updating": "Updating {{pct}}%",
-    "updateTitle": "Rulith Inference {{version}} is available"
+    "updateTitle": "Citric Inference {{version}} is available"
   },
   "footer": {
-    "madeBy": "made by Rulith",
+    "madeBy": "fork of Rulith Inference",
     "source": "Source",
     "guide": "Guide",
     "licenses": "Licenses"
@@ -103,7 +103,7 @@
     "tokens": "tokens"
   },
   "welcome": {
-    "title": "Welcome to Rulith Inference",
+    "title": "Welcome to Citric Inference",
     "subtitle": "Run Qwen4-35B-A3B and Qwen3.8 Flash Next locally on your Ryzen AI Max.",
     "searching": "Looking for model files…",
     "noModelTitle": "No model files found",
@@ -127,7 +127,7 @@
     "kindProjection": "Vision projectors",
     "kindAll": "All files",
     "folders": "Model folders",
-    "foldersHelp": "Rulith Inference scans these folders for GGUF files. It only reads them and never changes a file.",
+    "foldersHelp": "Citric Inference scans these folders for GGUF files. It only reads them and never changes a file.",
     "foldersSave": "Save and scan",
     "foldersSaved": "Model folders saved",
     "removeFolder": "Remove folder",
@@ -257,7 +257,7 @@
     },
     "startup": {
       "title": "Startup",
-      "autoload": "Load the model when Rulith Inference starts",
+      "autoload": "Load the model when Citric Inference starts",
       "autoloadHelp": "Off by default. Loads the last model with its saved settings, even when the app starts in the tray."
     },
     "network": {
@@ -270,7 +270,7 @@
       "lanInfo": "Off by default: the server listens on 127.0.0.1, which only this PC reaches. When on, it listens on all of this PC's addresses (0.0.0.0), and phones, laptops and other computers on your network can send it requests as an OpenAI-compatible endpoint. Set an API key with it, so that only clients that know the key are answered. Applies the next time the model loads.",
       "endpoints": "Other devices use:",
       "noAddress": "This PC's network address could not be read; other devices use its IP address with port {{port}}.",
-      "firewall": "The first time the server listens on the network, Windows may ask whether to allow llama-server through the firewall: allow it on private networks. Rulith Inference does not change firewall settings itself.",
+      "firewall": "The first time the server listens on the network, Windows may ask whether to allow llama-server through the firewall: allow it on private networks. Citric Inference does not change firewall settings itself.",
       "noKey": "Without an API key, anyone on your network can use the model. Set one below.",
       "apiKey": "API key",
       "apiKeyHelp": "Optional. Requests must send it as \"Authorization: Bearer <key>\"; the chat here does that by itself",
@@ -460,7 +460,7 @@
   "dl": {
     "jobs": "Downloads",
     "recommended": "Recommended models",
-    "recommendedHint": "Tested with Rulith Inference: the files its numbers were measured with.",
+    "recommendedHint": "Tested with Citric Inference: the files its numbers were measured with.",
     "reading": "Reading the catalog…",
     "license": "License",
     "caps": {
@@ -485,13 +485,13 @@
     "allPresent": "Every file is in the Library",
     "download": "Download…",
     "fromRepo": "From a repository",
-    "repoHint": "Paste a Hugging Face or hf-mirror link, or owner/repo, to list its GGUF files. Models from other repositories are not tested by Rulith: try them and keep what works.",
+    "repoHint": "Paste a Hugging Face or hf-mirror link, or owner/repo, to list its GGUF files. Models from other repositories are not tested with Citric Inference: try them and keep what works.",
     "repoLabel": "Repository",
     "repoPlaceholder": "https://huggingface.co/owner/repo, or owner/repo",
     "list": "List files",
     "listFrom": "Read from",
     "commit": "commit {{commit}}",
-    "notTested": "Not tested by Rulith",
+    "notTested": "Not tested with Citric Inference",
     "repoModels": "Models in the repository",
     "incomplete": "Parts missing",
     "start": {
@@ -551,7 +551,7 @@
     "browse": "Find a model",
     "searchLabel": "Search models",
     "searchPlaceholder": "Search Hugging Face, or paste a repository link",
-    "searchHint": "Search finds GGUF repositories on Hugging Face, most downloaded first. Files Rulith Inference has its own kernels for are marked Tuned; other repositories are not tested by Rulith: try them and keep what works.",
+    "searchHint": "Search finds GGUF repositories on Hugging Face, most downloaded first. Files Citric Inference has its own kernels for are marked Tuned; other repositories are not tested with Citric Inference: try them and keep what works.",
     "picks": "Recommended",
     "tested": "Tested",
     "textTested": "Text tested at 8K",
@@ -563,7 +563,7 @@
     "options": "Download options",
     "companions": "Files that go with it",
     "tuned": "Tuned",
-    "tunedHint": "Rulith Inference has its own GPU kernels for this file",
+    "tunedHint": "Citric Inference has its own GPU kernels for this file",
     "readme": "Model card",
     "readmeNone": "This repository has no model card.",
     "readmeLoading": "Reading the model card…",

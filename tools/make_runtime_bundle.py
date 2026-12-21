@@ -190,7 +190,7 @@ def main():
     tree = ROOT / 'src' / 'llama.cpp'
     lic = out / 'licenses'
     lic.mkdir()
-    for src, name in ((ROOT / 'NOTICE.md', 'NOTICE.md'), (ROOT / 'LICENSE', 'LICENSE-rulith-inference'),
+    for src, name in ((ROOT / 'NOTICE.md', 'NOTICE.md'), (ROOT / 'LICENSE', 'LICENSE-citric-inference'),
                       (tree / 'LICENSE', 'LICENSE-llama.cpp'),
                       (tree / 'licenses' / 'LICENSE-hipfire-APACHE', 'LICENSE-hipfire-APACHE'),
                       (tree / 'licenses' / 'NOTICE-hipfire', 'NOTICE-hipfire'),

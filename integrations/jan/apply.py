@@ -21,18 +21,17 @@ ROOT = HERE.parents[1]
 # Up to 0.3.5 the app was Strix Llama (LEGACY_NAME, the name an existing install is found by); it was
 # renamed in 0.3.6 so as not to be confused with halo-box/strix-llama.cpp, and the slug stayed, so the
 # data, the settings and the app's identity carry over unchanged.
-NAME = 'Rulith Inference'
+NAME = 'Citric Inference'
 LEGACY_NAME = 'Strix Llama'
 SLUG = 'strixllama'
 # The exe, named after the product since 0.6.2 (it was the slug, strixllama.exe); the install folder is the
 # product name, and the setup moves an install from the old folder (NSIS_HOOKS: STRIX_MOVE_TO_PRODUCT_DIR).
-BINARY = 'rulith-inference'
-# The repository on GitHub, renamed from rulith-dev/strixllama with the app: GitHub redirects the old
-# name, so the old updater endpoint and posted links keep working.
-REPO = 'rulith-dev/rulith-inference'
+BINARY = 'citric-inference'
+# The repository on GitHub for this fork (forked from rulith-dev/rulith-inference).
+REPO = 'CitrusSquid/Citric-Inference'
 # The publisher the installer registers the app under (Jan's configuration names Menlo Research, which
 # made Jan, not this build); the uninstall entry and the install-location key go under it.
-PUBLISHER = 'Rulith'
+PUBLISHER = 'CitrusSquid'
 # Ours, not Jan's: the installer's file name, the uninstall entry and Settings › General show it.
 VERSION = '0.10.0'
 ARGS = [a for a in sys.argv[1:] if not a.startswith('-')]
@@ -133,22 +132,22 @@ Var MovedFrom
 ; The installed host verifies process ownership and completes its save barrier.
 ; An older installation must finish running before its files can be replaced.
 !macro RULITH_PREPARE_REMOVAL
-  ${If} ${FileExists} "$INSTDIR\rulith-inference.exe"
+  ${If} ${FileExists} "$INSTDIR\citric-inference.exe"
   ${AndIf} ${FileExists} "$INSTDIR\runtime\tools\manager.py"
-    nsExec::Exec '"$INSTDIR\rulith-inference.exe" --prepare-uninstall'
+    nsExec::Exec '"$INSTDIR\citric-inference.exe" --prepare-uninstall'
     Pop $0
     ${If} $0 != 0
-      Abort "Rulith Inference could not finish saving. Retry from the application."
+      Abort "Citric Inference could not finish saving. Retry from the application."
     ${EndIf}
   ${ElseIf} ${FileExists} "$INSTDIR\runtime\tools\manager.py"
     System::Call 'kernel32::SetEnvironmentVariable(t "RULITH_SETUP_ROOT", t "$INSTDIR") i.r0'
     ${If} $0 = 0
-      Abort "Rulith Inference could not check the existing installation."
+      Abort "Citric Inference could not check the existing installation."
     ${EndIf}
     nsExec::Exec `powershell -NoProfile -Command "exit [int][bool](Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith([IO.Path]::Combine($$env:RULITH_SETUP_ROOT,'runtime') + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) })"`
     Pop $0
     ${If} $0 != 0
-      Abort "Stop the running processes in this Rulith Inference installation, then retry."
+      Abort "Stop the running processes in this Citric Inference installation, then retry."
     ${EndIf}
   ${EndIf}
 !macroend
@@ -926,7 +925,7 @@ def brand(keep_data_dir=False):
         web_pkg.write_text(json.dumps(web, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
     cargo = JAN / 'src-tauri/Cargo.toml'
     if not keep_data_dir:
-        data['identifier'] = 'dev.rulith.strixllama'
+        data['identifier'] = 'dev.citrussquid.citric-inference'
         replace_once(cargo, '[package]\nname = "Jan"\n', '[package]\nname = "strixllama"\n')
         replace_once(cargo, 'default-run = "Jan"\n', 'default-run = "strixllama"\n')
     text = cargo.read_text(encoding='utf-8')
@@ -973,9 +972,9 @@ def brand(keep_data_dir=False):
         # first run would carry off - and remove - an installed Jan's settings.
         constants = JAN / 'src-tauri/src/core/app/constants.rs'
         replace_once(constants, 'pub const TAURI_BUNDLE_IDENTIFIER: &str = "jan.ai.app";',
-                     'pub const TAURI_BUNDLE_IDENTIFIER: &str = "dev.rulith.strixllama";')
+                     'pub const TAURI_BUNDLE_IDENTIFIER: &str = "dev.citrussquid.citric-inference";')
         replace_once(constants, 'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "jan.ai.app");',
-                     'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "dev.rulith.strixllama");')
+                     'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "dev.citrussquid.citric-inference");')
     # The updater, pointed at this project's releases and this project's key. Jan's configuration named
     # Jan's endpoints and carried Jan's signing key, so an upstream release would have verified and installed
     # over this build - runtime and model pages gone - and up to 0.2.4 the updater was simply off. Since 0.2.5
@@ -1148,12 +1147,12 @@ import re
 # straight into the word, and \w counts their characters as word characters.
 PRODUCT_WORD = re.compile(r'(?<![A-Za-z])Jan(?![A-Za-z])')
 CREDITS = {
-    'en': (f"{NAME} is a build of Jan by Menlo Research (Apache-2.0), with its own inference "
-           "runtime and management pages in place of Jan's engines and providers.",
+    'en': (f"{NAME} is a fork of Rulith Inference (MIT, Copyright (c) 2026 Victor Shaw / Rulith) with Rulith Brain removed, "
+           "built on Jan by Menlo Research (Apache-2.0) with its own inference runtime and management pages in place of Jan's engines and providers.",
            "It runs on llama.cpp, TheRock ROCm and Tauri. NOTICE.md and the licence texts are in "
            "the runtime\\licenses folder of the install."),
-    'zh-CN': (f"{NAME} 基于 Menlo Research 的 Jan（Apache-2.0）构建，用自己的推理运行时和管理页面"
-              "取代了 Jan 的引擎与模型提供商。",
+    'zh-CN': (f"{NAME} 是 Rulith Inference（MIT，Copyright (c) 2026 Victor Shaw / Rulith）移除 Rulith Brain 后的分叉，"
+              "基于 Menlo Research 的 Jan（Apache-2.0）构建，用自己的推理运行时和管理页面取代了 Jan 的引擎与模型提供商。",
               "底层依赖 llama.cpp、TheRock ROCm 与 Tauri。NOTICE.md 与各许可全文位于安装目录的 runtime\\licenses 文件夹。"),
 }
 
@@ -1234,7 +1233,7 @@ def brand_text():
 
     # The update prompt's release notes come from GitHub's list of releases: this project's, not Jan's
     replace_once(JAN / 'web-app/src/hooks/useReleaseNotes.ts', "'https://api.github.com/repos/janhq/jan/releases'",
-                 f"'https://api.github.com/repos/rulith-dev/{SLUG}/releases'")
+                 f"'https://api.github.com/repos/{REPO}/releases'")
     # Installing an update replaces runtime\bin\hip, which the model server holds open: stop it first, through
     # the manager, so the conversations in memory are written to the disk tier as on any unload. The setup's
     # pre-install hook stops one that is still running (a manual install over a running app).

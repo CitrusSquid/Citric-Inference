@@ -2,7 +2,7 @@
 
 Release-machine dependency: cryptography. No private signing key is read.
 
-    python tools/verify_release_assets.py dist/Rulith-Inference_0.6.8_x64-setup.exe \
+    python tools/verify_release_assets.py dist/Citric-Inference_0.10.0_x64-setup.exe \
         --notes docs/releases/v0.6.8.md --sampled-dir tmp/rel068
 """
 import argparse
@@ -40,7 +40,7 @@ def verify(setup, notes, manifest_path, public_key_path, sampled_dir=None):
     first_paragraph = notes.read_text(encoding='utf-8').strip().split('\n\n', 1)[0]
     if manifest['version'] != version or manifest['notes'] != first_paragraph:
         raise ValueError('manifest version or notes do not match the release')
-    url = f'https://github.com/rulith-dev/rulith-inference/releases/download/v{version}/{setup.name}'
+    url = f'https://github.com/CitrusSquid/Citric-Inference/releases/download/v{version}/{setup.name}'
     for platform in ('windows-x86_64-nsis', 'windows-x86_64'):
         entry = manifest['platforms'][platform]
         if entry['signature'] != signature_text or entry['url'] not in (url, 'https://gh-proxy.com/' + url):

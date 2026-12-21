@@ -6,6 +6,14 @@
 
 ## English
 
+### Fork notice — Citric Inference
+
+**Citric Inference** ([`CitrusSquid/Citric-Inference`](https://github.com/CitrusSquid/Citric-Inference)) is a
+community fork of **Rulith Inference** ([`rulith-dev/rulith-inference`](https://github.com/rulith-dev/rulith-inference),
+MIT License, Copyright (c) 2026 Victor Shaw / Rulith). It was originally forked from Rulith Inference `v0.9.0`,
+merges upstream changes through `v0.10.0`, **removes Rulith Brain** to focus solely on local inference, and
+includes local bug fixes for missing-path error handling in the manager.
+
 This repository contains only the scripts, patches, UI overlay and measurement data written for this
 project. It contains no model weights, no third-party source trees and no prebuilt binaries: the
 `src/`, `bin/`, `toolchain/` and `models/` directories are excluded by `.gitignore`;
@@ -96,6 +104,13 @@ projector. Obtain them from their official channels and observe their own licens
 ---
 
 ## 中文
+
+### 分叉声明 —— Citric Inference
+
+**Citric Inference**（[`CitrusSquid/Citric-Inference`](https://github.com/CitrusSquid/Citric-Inference)）是
+**Rulith Inference**（[`rulith-dev/rulith-inference`](https://github.com/rulith-dev/rulith-inference)，MIT 许可，
+Copyright (c) 2026 Victor Shaw / Rulith）的社区分叉。本项目最初基于 Rulith Inference `v0.9.0` 创建，合并了上游至
+`v0.10.0` 的改动，**移除了 Rulith Brain** 以专注于本地推理，并包含针对管理器缺失路径错误处理的本地修复。
 
 本仓库只包含为本项目编写的脚本、补丁、界面覆盖层和实测数据，不含任何模型权重、第三方源码树或预编译二进制：
 `src/`、`bin/`、`toolchain/`、`models/` 均由 `.gitignore` 排除；前两者由 `bootstrap/bootstrap.py` 生成。
