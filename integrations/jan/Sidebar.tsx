@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { Link, useRouterState } from '@tanstack/react-router'
-import { ArrowDownToLine, Brain, Check, ChevronsUpDown, Database, ScrollText, SlidersHorizontal, Settings, Play, Square, RotateCw, Download } from 'lucide-react'
+import { ArrowDownToLine, Check, ChevronsUpDown, Database, ScrollText, SlidersHorizontal, Settings, Play, Square, RotateCw, Download } from 'lucide-react'
 import { toast } from 'sonner'
 import { SidebarGroup, SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
 import { Button } from '@/components/ui/button'
@@ -10,7 +10,6 @@ import { useAppUpdater } from '@/hooks/useAppUpdater'
 import { gb, modelLabel, serverState, useStrixLlamaStatus, type Model } from './status'
 import { useModelStore, useNextModel } from './store'
 import { StateDot, StatePill, openExternal, useTr } from './parts'
-import { inferenceAllowed, useMode } from './brainBridge'
 import { trayState } from './tray'
 
 // Jan's sidebar in the shape of Rulith's: the product's mark at the top, the model pages as their own group
@@ -40,13 +39,6 @@ export function ModelNav() {
   ] as const
   return (
     <SidebarGroup className="px-0 pb-0">
-      <SidebarMenu className="mb-2">
-        <SidebarMenuItem>
-          <SidebarMenuButton asChild isActive={pathname === '/brain'}>
-            <Link to="/brain"><Brain /><span>{tr('brain.nav')}</span></Link>
-          </SidebarMenuButton>
-        </SidebarMenuItem>
-      </SidebarMenu>
       <div className="px-2 pb-1 text-xs font-semibold text-muted-foreground">{tr('title')}</div>
       <SidebarMenu>
         {items.map(item => (
@@ -70,11 +62,9 @@ export function ModelPanel() {
   const catalog = useModelStore(s => s.catalog)
   const loadCatalog = useModelStore(s => s.loadCatalog)
   const modelBusy = useModelStore(s => s.busy)
-  const mode = useMode(s => s.mode)
   const statusError = useStrixLlamaStatus(s => s.error)
-  const allowed = inferenceAllowed(mode)
-  const busy = !allowed || modelBusy
-  const canUnload = trayState(status, mode, allowed, modelBusy, statusError).enabled
+  const busy = modelBusy
+  const canUnload = trayState(status, modelBusy, statusError).enabled
   const select = useModelStore(s => s.select)
   const load = useModelStore(s => s.load)
   const unload = useModelStore(s => s.unload)

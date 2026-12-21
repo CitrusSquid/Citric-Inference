@@ -6,24 +6,20 @@ import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { trayState } from '../tray.ts'
 
-const running = { active: 'inference', owner: { host: 'inference' } }
 const ready = { status: 'ready', identity: { pid: 123 } }
 const loading = { status: 'loading', identity: ready.identity }
-for (const [name, status, mode, allowed, busy, error, phase, enabled] of [
-  ['startup', undefined, null, false, false, '', 'checking', false],
-  ['idle', {}, { active: 'none' }, true, false, '', 'stopped', false],
-  ['ready', ready, running, true, false, '', 'ready', true],
-  ['ordinary load', loading, { ...running, target: 'inference', loading_inference: true }, false, false, '', 'loading', true],
-  ['action in progress', ready, running, true, true, '', 'ready', false],
-  ['Brain engine', ready, { active: 'brain' }, false, false, '', 'brainReady', false],
-  ['handoff to Inference', loading, { ...running, target: 'inference' }, false, false, '', 'switching', false],
-  ['foreign owner', ready, { ...running, owner: { host: 'standalone' }, error: {} }, false, false, '', 'failed', false],
-  ['engine crash', { failure: 'exit 1' }, { active: 'none' }, true, false, '', 'failed', false],
-  ['process vanished without logging', { exited: { reason: 'exited' } }, { active: 'none' }, true, false, '', 'failed', false],
-  ['unverified listener', { ...loading, failure: 'status unavailable' }, running, true, false, '', 'failed', false],
-  ['manager crash after ready', ready, running, true, false, 'pipe closed', 'unavailable', false],
+for (const [name, status, busy, error, phase, enabled] of [
+  ['startup', undefined, false, '', 'checking', false],
+  ['idle', {}, false, '', 'stopped', false],
+  ['ready', ready, false, '', 'ready', true],
+  ['loading', loading, false, '', 'loading', true],
+  ['action in progress', ready, true, '', 'ready', false],
+  ['engine crash', { failure: 'exit 1' }, false, '', 'failed', false],
+  ['process vanished without logging', { exited: { reason: 'exited' } }, false, '', 'failed', false],
+  ['unverified listener', { ...loading, failure: 'status unavailable' }, false, '', 'failed', false],
+  ['manager crash after ready', ready, false, 'pipe closed', 'unavailable', false],
 ]) {
-  test(name, () => assert.deepEqual(trayState(status, mode, allowed, busy, error), { phase, enabled }))
+  test(name, () => assert.deepEqual(trayState(status, busy, error), { phase, enabled }))
 }
 
 // Exercise the generated General store and Zustand's actual persist/rehydrate

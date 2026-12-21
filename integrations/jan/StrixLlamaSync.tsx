@@ -14,7 +14,6 @@ import { LAST_MODEL_KEY, PROVIDER, autoloadEnabled, endpointOf, request, serverS
 import './rulith-theme.css'
 // downloads from the page (a code block's button, a table's CSV) go through the app: see downloads.ts
 import './downloads'
-import { inferenceAllowed, readMode, useMode } from './brainBridge'
 import { useModelStore } from './store'
 import { trayState } from './tray'
 
@@ -47,12 +46,10 @@ export function StrixLlamaSync() {
   const refreshNetwork = useStrixLlamaNetwork((s) => s.refresh)
   const previous = useRef<ServerState | undefined>(undefined)
   const stopped = useRef<number | undefined>(undefined)
-  const mode = useMode(s => s.mode)
-  const modeError = useMode(s => s.error)
   const statusError = useStrixLlamaStatus(s => s.error)
   const busy = useModelStore(s => s.busy)
   const chinese = useGeneralSetting(s => s.currentLanguage === 'zh-CN')
-  const { phase, enabled } = trayState(status, mode, inferenceAllowed(mode), busy, modeError || statusError)
+  const { phase, enabled } = trayState(status, busy, statusError)
   useEffect(() => {
     if (!IS_WINDOWS || !IS_TAURI || getCurrentWebviewWindow().label !== 'main') return
     void emitTo({ kind: 'App' }, 'rulith-tray-state', { phase, enabled, chinese }).catch(console.error)
@@ -61,9 +58,9 @@ export function StrixLlamaSync() {
     if (!IS_WINDOWS || !IS_TAURI || getCurrentWebviewWindow().label !== 'main') return
     const handler = listen('rulith-tray-unload', async () => {
       const pid = useStrixLlamaStatus.getState().status?.identity?.pid
-      const [fresh, current] = await Promise.all([refresh(), readMode().catch(() => null)])
+      const fresh = await refresh()
       const store = useModelStore.getState()
-      if (!pid || fresh?.identity?.pid !== pid || !trayState(fresh, current, inferenceAllowed(current), store.busy, '').enabled) return
+      if (!pid || fresh?.identity?.pid !== pid || !trayState(fresh, store.busy, '').enabled) return
       if (!await store.unload()) {
         const window = getCurrentWebviewWindow()
         await window.unminimize()
@@ -76,7 +73,7 @@ export function StrixLlamaSync() {
   }, [refresh])
   useEffect(() => {
     if (!IS_WINDOWS) return
-    const handler = listen('brain-host-exit-failed', () => toast.error(t('strixllama:brain.exitFailed')))
+    const handler = listen('strixllama-exit-failed', () => toast.error(t('strixllama:tray.exitFailed')))
     return () => { void handler.then(remove => remove()).catch(() => {}) }
   }, [t])
 
@@ -91,23 +88,18 @@ export function StrixLlamaSync() {
       void tick()
       return () => clearTimeout(timer)
     }
-    // Saving an engine can hold up its status read. Mode progress has its own poll.
-    const stopMode = poll(readMode)
     const stopStatus = poll(refresh)
-    return () => { stopped = true; stopMode(); stopStatus() }
+    return () => { stopped = true; stopStatus() }
   }, [refresh])
 
   useEffect(() => {
-    if (!status || !mode || autoloadTried) return
+    if (!status || autoloadTried) return
     autoloadTried = true
-    // Recovery or a Brain session at startup consumes this launch opportunity.
-    // Returning to Inference later belongs to the coordinator.
-    if (!inferenceAllowed(mode) || mode.state !== 'idle' || mode.active !== 'none' || mode.transition_id) return
     const last = localStorage.getItem(LAST_MODEL_KEY)
     // only a clean start: not over a running server, not straight into a load that just failed
     if (!autoloadEnabled() || !last || status.identity || status.failure || !status.runtime_available) return
     request('start', { id: last }).then(() => refresh(), () => { /* a model that is gone: the welcome screen shows the choice */ })
-  }, [status, mode, refresh])
+  }, [status, refresh])
 
   useEffect(() => {
     const state = serverState(status)

@@ -24,7 +24,6 @@ import uuid
 
 # The embedded interpreter's isolated search path omits the application's tools.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from brain_runtime_host import HostError, OPS as RUNTIME_OPS, Runtime, home as brain_home
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'config' / 'jan'
@@ -219,6 +218,9 @@ ERRORS = {
     'request_invalid': 'The request is malformed',
     'windows_only': 'This manager runs on Windows only',
     'stop_failed': 'The model process could not be stopped',
+    'stop_timeout': 'The model process did not stop in time',
+    'persist_failed': 'The engine could not save its conversations',
+    'owner_unknown': 'The engine process could not be identified',
     'launch_failed': 'The model process did not start; see the log',
     'dl_running': 'A download is already running',
     'dl_unknown': 'No such download',
@@ -357,14 +359,13 @@ def read_json(path, default):
 
 
 def atomic_json(path, data):
-    if path.name=='process.json':
-        from brain_runtime_host import write_json
-        retry_busy(lambda:write_json(path,data))
-        return
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     try:
+        with temp.open('w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         retry_busy(lambda: os.replace(temp, path))
     finally:
         temp.unlink(missing_ok=True)
@@ -476,7 +477,10 @@ def identifier(path):
 
 
 def checked_file(value, roots=None):
-    path = Path(value).resolve(strict=True)
+    try:
+        path = Path(value).resolve(strict=True)
+    except OSError:
+        fail('model_unlisted')
     if not path.is_file() or path.suffix.lower() != '.gguf':
         fail('not_gguf')
     if not any(path.is_relative_to(Path(root).resolve()) for root in (settings()['roots'] if roots is None else roots)):
@@ -962,6 +966,7 @@ def validate_profile(raw, model):
         # a path the user picked goes through the full check (it must sit in a registered model root);
         # the automatic one ships beside the model, so only its existence matters
         if cfg['mmproj']:
+            if not Path(cfg['mmproj']).is_file(): fail('mmproj_path')
             projector = checked_file(cfg['mmproj'])
             if not projector_matches(model, projector): fail('mmproj_mismatch', name=projector.name)
         elif not mmproj_path(cfg, model): fail('mmproj_missing', name='mmproj*.gguf')
@@ -1902,14 +1907,14 @@ def process_identity(pid, terminate=False, expected=None, exe_name='llama-server
     if not handle:
         if ctypes.get_last_error() == 87:
             return None
-        raise HostError('owner_unknown')
+        fail('owner_unknown')
     try:
         if k.WaitForSingleObject(handle,0)==0:
             return None
         buf, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
-        if not k.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)): raise HostError('owner_unknown')
+        if not k.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)): fail('owner_unknown')
         times = [wintypes.FILETIME() for _ in range(4)]
-        if not k.GetProcessTimes(handle,*[ctypes.byref(t) for t in times]): raise HostError('owner_unknown')
+        if not k.GetProcessTimes(handle,*[ctypes.byref(t) for t in times]): fail('owner_unknown')
         birth = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
         result = {'pid':int(pid), 'exe':str(Path(buf.value).resolve()), 'birth':birth}
         if terminate:
@@ -1919,7 +1924,7 @@ def process_identity(pid, terminate=False, expected=None, exe_name='llama-server
             if result != expected or Path(result['exe']).name.lower() != exe_name:
                 fail('identity_changed')
             if not k.TerminateProcess(handle,0): fail('stop_failed')
-            if k.WaitForSingleObject(handle,10000) != 0: raise HostError('stop_timeout')
+            if k.WaitForSingleObject(handle,10000) != 0: fail('stop_timeout')
         return result
     finally: k.CloseHandle(handle)
 
@@ -2052,7 +2057,7 @@ def discover():
     k=ctypes.WinDLL('kernel32',use_last_error=True)
     k.CreateToolhelp32Snapshot.restype=wintypes.HANDLE
     snapshot=wintypes.HANDLE(k.CreateToolhelp32Snapshot(2,0))
-    if snapshot.value==wintypes.HANDLE(-1).value: raise HostError('owner_unknown')
+    if snapshot.value==wintypes.HANDLE(-1).value: fail('owner_unknown')
     try:
         row=Entry()
         row.size=ctypes.sizeof(row)
@@ -2062,13 +2067,13 @@ def discover():
             if row.exe.lower()=='llama-server.exe':
                 try:
                     ident=process_identity(row.pid)
-                except HostError:
+                except ManagerError:
                     result.append({'ProcessId':row.pid,'ExecutablePath':None})
                 else:
                     if ident:
                         result.append({'ProcessId':row.pid,'ExecutablePath':ident['exe']})
             present=k.Process32NextW(snapshot,ctypes.byref(row))
-        if ctypes.get_last_error()!=18: raise HostError('owner_unknown')
+        if ctypes.get_last_error()!=18: fail('owner_unknown')
         return result
     finally:
         k.CloseHandle(snapshot)
@@ -2281,7 +2286,7 @@ def load_stalled(s):
         return False
 
 
-def launch(m, cfg, context=None):
+def launch(m, cfg, replaced=False):
     """Start the runtime for model m with the already validated profile cfg: check the port, write
     the log banner, record the process identity."""
     net = network()
@@ -2304,8 +2309,6 @@ def launch(m, cfg, context=None):
     log.parent.mkdir(exist_ok=True)
     command=argv(m,cfg,net)
     env=runtime_environment(cfg)
-    admin = os.urandom(32).hex()
-    env['RULITH_LAUNCH_ADMIN'] = admin
     # the server's request log beside its console log: every request as received, the raw output and the parsed tool
     # calls, for debugging (STRIX_REQUEST_LOG, since 0.5.2; repeated long parts are written once per file).
     # RULITH_REQUEST_LOG=0 in the environment turns it off
@@ -2336,10 +2339,39 @@ def launch(m, cfg, context=None):
                started_at=dt.datetime.now().astimezone().isoformat(),adopted=False,
                runtime_env={k:v for k,v in env.items() if k.startswith(('LLAMA_','GGML_','STRIX_'))},
                host=net['host'],port=net['port'],api_key=net['api_key'],mem=gpu_share_estimate(m,cfg))
-    if context:
-        saved.update(owner=context['owner'],launch_id=context.get('launch_id') or str(uuid.uuid4()),admin_token=admin)
+    if replaced:
+        saved['replaced'] = True
     atomic_json(DATA/'process.json',saved)
     return public(saved)
+
+
+def stop_server(s=None):
+    s = state() if s is None else s
+    if s.get('identity'):
+        if (s.get('profile') or {}).get('prompt_cache_disk') and can_poll(s):
+            srv = listening(s)
+            try:
+                ready = http_json('/health', srv).get('status') == 'ok'
+            except Exception:
+                ready = False
+            if ready:
+                try:
+                    req = urllib.request.Request(
+                        base_url(srv) + '/strix/persist',
+                        data=b'{}',
+                        headers={'Content-Type': 'application/json', **auth_headers(srv)},
+                    )
+                    with HTTP.open(req, timeout=150) as response:
+                        reply = json.loads(response.read(1 << 20))
+                    if not (isinstance(reply, dict) and reply.get('success') is True):
+                        fail('persist_failed')
+                except (OSError, ValueError, TypeError):
+                    fail('persist_failed')
+        process_identity(s['identity']['pid'], True, s['identity'])
+        atomic_json(DATA / 'process.json', {'last_log': s.get('log', '')})
+    elif 'exited' in s:
+        atomic_json(DATA / 'process.json', {'last_log': s.get('last_log', '')})
+    return {'status': 'stopped'}
 
 # ---- model downloads (tools/downloader.py; tmp/downloads/DESIGN.md) ----
 
@@ -2664,7 +2696,7 @@ def dl_cancel(jobdir, delete_parts=True):
     return dl_status()
 
 
-def handle(op, data, context=None):
+def handle(op, data):
     if op=='catalog': return catalog(bool(data.get('refresh')))
     if op=='dl_catalog': return dl_catalog()
     if op=='dl_search': return dl_search(data)
@@ -2699,16 +2731,18 @@ def handle(op, data, context=None):
     if op=='roots':
         roots=data['roots']
         if not isinstance(roots,list) or not 1 <= len(roots) <= 12: fail('roots_count')
-        parsed=[str(Path(r).resolve(strict=True)) for r in roots]
+        try:
+            parsed=[str(Path(r).resolve(strict=True)) for r in roots]
+        except OSError:
+            fail('root_missing')
         if any(not Path(r).is_dir() for r in parsed): fail('root_missing')
         cfg=settings();cfg['roots']=list(dict.fromkeys(parsed));atomic_json(DATA/'settings.json',cfg)
         return catalog(True)
     if op=='save':
         m=model_by_id(data['id']); cfg=validate_profile(data['profile'],m)
         all_cfg=settings();all_cfg['profiles'][m['id']]={**cfg,'version':PROFILE_VERSION};atomic_json(DATA/'settings.json',all_cfg)
-        s=state(); live=False
-        if context and context.get('permit') and s.get('owner')==context.get('owner'):
-            live=apply_live(s,m,cfg)
+        s=state()
+        live=apply_live(s,m,cfg) if s.get('identity') else False
         return {'profile':cfg,'gpu_budget':profile_gpu_budget(m,cfg),'restart_required':bool(s.get('identity')) and not live,'applied_live':live,'argv':masked(argv(m,cfg))}
     if op=='network': return network_view()
     if op=='save_network':
@@ -2717,221 +2751,34 @@ def handle(op, data, context=None):
         all_cfg=settings();all_cfg['network']=net;atomic_json(DATA/'settings.json',all_cfg)
         s=state()
         return {'network':network_view(s),'restart_required':bool(s.get('identity'))}
-    if op in ('start','stop'):
-        return host_request(op,data)
+    if op=='start':
+        if state().get('identity'): fail('already_loaded')
+        m=model_by_id(data['id'])
+        if m['role']!='model': fail('not_a_model')
+        cfg=validate_profile(data.get('profile',profile(m)),m)
+        return {**launch(m,cfg),'status':'loading'}
+    if op=='stop':
+        return stop_server()
+    if op=='replace':
+        s=state()
+        if not s.get('identity'): return {'status':'stopped'}
+        m=model_by_id(s['model_id'])
+        if data.get('reason')=='loader': remember_loader(m,'mmap')
+        stop_server(s)
+        return {**launch(m,s['profile'],replaced=True),'status':'loading'}
     fail('unknown_op')
 
 
 # read-only operations that wait on the network: run without the manager lock (main)
 UNLOCKED_OPS = ('dl_search', 'dl_repo', 'dl_readme', 'dl_info')
-INFERENCE_OPS = frozenset('catalog status logs slots profile roots save start stop network save_network dl_catalog '
+INFERENCE_OPS = frozenset('catalog status logs slots profile roots save start stop replace network save_network dl_catalog '
                           'dl_search dl_repo dl_readme dl_info dl_start dl_status dl_pause dl_resume dl_cancel'.split())
-
-
-def host_request(op, data, context=None):
-    from brain_host_abi import BrainHostV1, DOWNLOAD, OPS as MODULE_OPS, frame_data, frame_result, log_slice, ui_store
-    from mode_coordinator import Coordinator, Engines, OPS as MODE_OPS, identity
-    runtime = Runtime(brain_home())
-    if op in RUNTIME_OPS:
-        return runtime.operation(op,data)
-    ctx = context or {}
-    host = BrainHostV1(runtime, ROOT, settings()['roots'], context, ctx.get('host_kind','inference'))
-    engines = Engines(sys.modules[__name__],host,context)
-    journal_owner = {**ctx['owner'],**ctx.get('parent_identity',{})} if ctx.get('owner') else None
-    coordinator = Coordinator(runtime.config,journal_owner,engines)
-    if op=='mode_status':
-        if data: fail('request_invalid')
-        if ctx.get('permit'):
-            coordinator.recover()
-        return coordinator.status()
-    if op=='host_replay' and context:
-        prior=coordinator.replay(coordinator.read(),data['op'],data['data'])
-        if prior is not None:
-            return coordinator.status(prior)
-        fail('switch_busy')
-    if op=='save' and context:
-        from mode_coordinator import BUSY
-        if coordinator.read()['state'] in BUSY:fail('switch_busy')
-        if ctx.get('permit'):
-            active,r=engines.current()
-            if active=='inference':
-                engines.check(active,r)
-        from brain_runtime_host import lease
-        with lease(DATA/'manager.lock'):
-            return handle('save',data,ctx)
-    if op in MODE_OPS or op in ('host_run','host_finish_start','host_accept','start','stop','host_close','host_replace'):
-        if not ctx.get('permit'): fail('owner_required')
-        coordinator.recover()
-        if op=='host_finish_start':
-            j=coordinator.read()
-            if j['state']!='waiting_ready' or j['owner']!=journal_owner:fail('transition_stale')
-            try:
-                mode,record=engines.current()
-                if mode!='inference' or identity(record)!=j['dest_identity']:raise HostError('owner_unknown')
-                engines.ready(mode,record,j['transition_id'])
-                engines.admission(mode,record,j['transition_id'],True)
-                coordinator.update(state='inference_ready',selected='inference',target=None,error=None)
-            except Exception as e:
-                coordinator.update(state='blocked',error=dict(code=getattr(e,'code','ready_timeout'),params={}))
-            return coordinator.status()
-        if op=='host_run':
-            return coordinator.run()
-        if op=='host_accept':
-            j,fresh = coordinator.accept(data['op'],data['data'])
-            return dict(fresh=fresh,status=coordinator.status(j))
-        if op in MODE_OPS:
-            j,fresh = coordinator.accept(op,data)
-            return coordinator.run() if fresh else coordinator.status(j)
-        j = coordinator.read()
-        from mode_coordinator import BUSY
-        # A load that died can leave a terminal error and a target in the journal.
-        # Preserve it for recovery. A verified empty installation has nothing to save.
-        if op=='host_close' and j['target']:
-            # The native host has also joined its direct-load readiness worker.
-            # A worker that crashed can leave waiting_ready behind.
-            direct_load = j['state']=='waiting_ready' and any(
-                r['op']=='start' and r['request_id']==j['transition_id'] for r in j['requests'])
-            if (j['state'] not in BUSY or direct_load) and not engines.current()[0]:
-                return {'status':'stopped'}
-        if j['state'] in BUSY or j['target']: fail('switch_busy')
-        mode,record = engines.current()
-        if op=='host_close' or op=='stop':
-            if mode:
-                if op=='stop' and mode!=ctx.get('scope','inference'): fail('owner_busy')
-                tid = str(uuid.uuid4())
-                snap = engines.snapshot(mode,record)
-                coordinator.update(state='checking',source=mode,source_identity=identity(record),dest_identity=None,
-                                   target=mode,restore=snap,transition_id=tid,owner=journal_owner,error=None,
-                                   requests=[*j['requests'][-31:],dict(op='host_stop',data={},request_id=tid,transition_id=tid)])
-                try:
-                    coordinator.barrier(mode,record,tid)
-                except Exception as exc:
-                    code = getattr(exc,'code','save_failed')
-                    coordinator.update(state='save_failed' if code in ('persist_failed','save_failed') else 'blocked',
-                                       error=dict(code=code,params={}))
-                    raise HostError(code) from None
-                coordinator.update(state='idle',target=None)
-            elif op=='stop':
-                path=engines.paths[ctx.get('scope','inference')]
-                prior=read_json(path,{})
-                if 'exited' in prior:
-                    atomic_json(path,{'last_log':prior.get('last_log','')})
-            return {'status':'stopped'}
-        if op=='host_replace':
-            if mode!='inference': fail('owner_busy')
-            model = model_by_id(record['model_id'])
-            if data.get('reason')=='loader': remember_loader(model,'mmap')
-            host_request('stop',{},ctx)
-            data = dict(id=model['id'],profile=record['profile'])
-        if j['selected']!='inference': fail('switch_busy')
-        if engines.current()[0]: fail('already_loaded')
-        model = model_by_id(data['id'])
-        if model['role']!='model': fail('not_a_model')
-        cfg = validate_profile(data.get('profile',profile(model)),model)
-        tid = str(uuid.uuid4())
-        ctx['launch_id']=tid
-        coordinator.update(state='starting',source=None,target='inference',transition_id=tid,owner=journal_owner,
-                           restore=engines.snapshot('inference',None),dest_identity=None,error=None,
-                           requests=[*j['requests'][-31:],dict(op='start',data=dict(model_id=model['id'],model_path=model['path'],
-                                      profile=cfg),request_id=tid,transition_id=tid)])
-        try:
-            result = launch(model,cfg,ctx)
-            mode,record = engines.current()
-            if mode!='inference': raise HostError('owner_unknown')
-        except Exception:
-            coordinator.update(state='blocked',error=dict(code='launch_failed',params={}))
-            raise
-        coordinator.update(state='waiting_ready',dest_identity=identity(record))
-        return {**result,'status':'loading'}
-    if op in ('ui_store_read','ui_store_write') and context:
-        return ui_store(runtime.config,op,data)
-    if op=='host_verify' and context:
-        with runtime.generation():
-            _,digest = runtime.verified(runtime.live)
-            if ctx.get('digest') != digest: raise HostError('runtime_untrusted')
-            return {'verified':True}
-    if op=='host_launch_view' and context:
-        r = host.process_state()
-        if not r: raise HostError('brain_not_running')
-        return dict(status='loading',model_id=r['model_id'],started_at=r['started_at'],
-                    brain={k:r['brain'][k] for k in ('dir','read_only')})
-    if op=='host_endpoint' and context:
-        mode,r = engines.current()
-        if mode!='brain': raise HostError('brain_not_running')
-        if coordinator.read()['state'] in ('draining','saving_brain','stopping','starting','waiting_ready'):
-            raise HostError('switch_busy')
-        url,headers = engines.endpoint('brain',r)
-        return dict(url=url,headers=headers)
-    if ctx.get('frame'):
-        approved = {Path(p).resolve() for p in ctx.get('picked',[])}
-        if op!='brain_folder_add':
-            prefs = host.read_json(host.config_dir/'settings.json',{})
-            app = prefs.get('brain_app') or {}
-            approved.update(Path(p).resolve() for p in [*prefs.get('roots',[]),*app.get('known',[]),
-                app.get('memory_dir'),host.brain_home,*ctx.get('offered',[])] if isinstance(p,(str,Path)) and p)
-        frame_data(op,data,approved)
-        if op in ('status','logs'):
-            active,record=engines.current()
-            r=record if active=='brain' else {}
-            if op=='logs':
-                log = Path(r.get('log') or host.read_json(host.config_dir/'process.json',{}).get('last_log',''))
-                if not log.resolve().is_relative_to(host.brain_home/'logs') or not log.is_file():
-                    return dict(file='',offset=0,reset=False,text='')
-                return log_slice(log,data.get('offset',0),r)
-            if not r: return dict(status='stopped',endpoint='')
-            base=base_url(listening(r))
-            ready=False
-            if listener_matches(r):
-                try: ready = engines.request('brain',r,'/health').get('status')=='ok'
-                except OSError: pass
-            return dict(status='ready' if ready else 'loading',endpoint=base,started_at=r['started_at'],
-                        brain={k:r['brain'][k] for k in ('dir','read_only')})
-        if op=='roots':
-            from brain_runtime_host import lease
-            with lease(host.config_dir/'manager.lock'):
-                cfg = host.read_json(host.config_dir/'settings.json',{})
-                cfg['roots'] = list(dict.fromkeys(data['roots']))
-                host.atomic_json(host.config_dir/'settings.json',cfg)
-            return dict(roots=cfg['roots'])
-        if op in DOWNLOAD:
-            return host.download(op,data)
-        if op in ('brain_memory','brain_app_start'): fail('op_denied')
-        if op not in ('brain_app','brain_licence','brain_capacity','brain_self','brain_room','brain_web_settings'):
-            host.process_state()
-            if coordinator.read()['state'] in ('draining','saving_brain','stopping'): fail('switch_busy')
-    if op in MODULE_OPS:
-        if op=='brain_app_start' and not ctx.get('permit'): fail('owner_required')
-        result=host.invoke(op,data)
-        return frame_result(result) if ctx.get('frame') else result
-    fail('unknown_op')
-
-
-def native_context():
-    # Only a child of this installation's actual desktop process consumes the private pipe header.
-    raw = sys.stdin.buffer.readline(65537)
-    if len(raw)>65536 or not raw.endswith(b'\n'): fail('request_invalid')
-    import msvcrt
-    if ctypes.windll.kernel32.GetFileType(wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno())))!=3:
-        fail('owner_required')
-    ctx = json.loads(raw)
-    if not isinstance(ctx,dict): fail('owner_required')
-    ident = process_identity(os.getppid())
-    if not ident: fail('owner_required')
-    exe = Path(ident['exe'])
-    if exe.name.lower() not in ('rulith-inference.exe','rulith-brain.exe','jan.exe'): fail('owner_required')
-    installed = exe.parent/'runtime'
-    dev = ROOT/'src/jan/src-tauri'
-    if not (installed.resolve()==ROOT or exe.is_relative_to(ROOT) and dev.is_dir()): fail('owner_required')
-    ctx['owner'] = {k:ctx['owner'][k] for k in ('host','install_id','instance_id')}
-    ctx['parent_identity'] = {**ident,'birth':str(ident['birth'])}
-    return ctx
 
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     try:
-        context = native_context() if sys.argv[1:]==['--native'] else None
-        limit = (16<<20)+8192 if context and context.get('store') else 65536
+        limit = 65536
         raw=sys.stdin.buffer.read(limit+1)
         if len(raw)>limit: fail('request_too_large')
         try:
@@ -2941,17 +2788,10 @@ def main():
         if (not isinstance(request,dict) or set(request)-{'op','data'} or not isinstance(request.get('op'),str)
                 or not isinstance(request.get('data',{}),dict)): fail('request_invalid')
         op = request['op']
-        if context and context.get('store') and op not in ('ui_store_read','ui_store_write'): fail('op_denied')
-        # Serialize all access across the short-lived native IPC helpers - except the Downloads reads that wait on the
-        # network (search, a repository's files or model card) and change nothing here: holding the lock through a
-        # 1-2 s request made the page's other calls queue past msvcrt's 10 s limit ([Errno 36], 0.6.1).
-        if (op.startswith(('brain_','mode_','host_','ui_store_')) or op in ('brain','start','stop')
-                or context and (op=='save' or context.get('frame'))):
-            result=host_request(op,request.get('data',{}),context)
-        elif op not in INFERENCE_OPS:
+        if op not in INFERENCE_OPS:
             fail('unknown_op')
-        elif request.get('op') in UNLOCKED_OPS:
-            result=handle(request['op'],request.get('data',{}))
+        elif op in UNLOCKED_OPS:
+            result=handle(op,request.get('data',{}))
         else:
             DATA.mkdir(parents=True,exist_ok=True)
             with (DATA/'manager.lock').open('a+b') as lock:
@@ -2966,10 +2806,10 @@ def main():
                     except OSError:
                         if time.time()>deadline: raise
                         time.sleep(0.02)
-                try: result=handle(request['op'],request.get('data',{}))
+                try: result=handle(op,request.get('data',{}))
                 finally: lock.seek(0);msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
         print(json.dumps({'ok':True,'data':result},ensure_ascii=False))
-    except (ManagerError,HostError) as exc:
+    except ManagerError as exc:
         print(json.dumps({'ok':False,'error':str(exc),'code':exc.code,'params':exc.params},ensure_ascii=False))
         sys.exit(1)
     except Exception:

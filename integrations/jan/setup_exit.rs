@@ -84,7 +84,7 @@ pub fn prepare() -> Result<(), String> {
     {
         Ok(pipe) => pipe,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return crate::brain_host::prepare_uninstall()
+            return crate::strixllama::prepare_uninstall()
         }
         Err(e) => return Err(e.to_string()),
     };
@@ -112,5 +112,5 @@ pub fn prepare() -> Result<(), String> {
     {
         return Err("Desktop did not finish saving and exit".into());
     }
-    crate::brain_host::prepare_uninstall()
+    crate::strixllama::prepare_uninstall()
 }

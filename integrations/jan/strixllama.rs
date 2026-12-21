@@ -1,6 +1,8 @@
 //! strixllama management over native IPC; the helper never exposes a network port.
-use serde_json::Value;
-use std::{io::Write, path::PathBuf, process::{Command, Stdio}};
+use serde_json::{json, Value};
+use std::{io::Write, path::PathBuf, process::{Command, Stdio}, sync::Mutex};
+
+static SERVER_LOCK: Mutex<()> = Mutex::new(());
 
 /// The text of a document dropped on the chat box. An HTML5 drop hands the webview the file's bytes but not its path
 /// (Jan turns Tauri's own drop handling off, since its image drops need the HTML5 events), so the bytes come here raw
@@ -111,11 +113,35 @@ pub async fn strixllama_request(request: Value) -> Result<Value, String> {
          "dl_cancel"].contains(&op) {
         return Err("Unsupported strixllama operation".into());
     }
-    #[cfg(windows)]
-    if matches!(op, "start" | "stop" | "status" | "save") {
-        return crate::brain_host::inference_request(request).await;
-    }
-    tauri::async_runtime::spawn_blocking(move || helper(&request, None)).await
+    let op = op.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if op == "status" {
+            let result = helper(&request);
+            if let Ok(ref v) = result {
+                if let Some(reason) = v["replacement_needed"].as_str() {
+                    if let Ok(_guard) = SERVER_LOCK.try_lock() {
+                        let _ = helper(&json!({"op": "replace", "data": {"reason": reason}}));
+                    }
+                }
+            }
+            return result;
+        }
+        if matches!(op.as_str(), "start" | "stop" | "save") {
+            let _guard = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            return helper(&request);
+        }
+        helper(&request)
+    }).await
+        .map_err(|_| "The manager stopped unexpectedly".to_owned())?
+}
+
+pub fn prepare_uninstall() -> Result<(), String> {
+    let _guard = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    helper(&json!({"op": "stop", "data": {}})).map(|_| ())
+}
+
+pub async fn prepare_exit() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(prepare_uninstall).await
         .map_err(|_| "The manager stopped unexpectedly".to_owned())?
 }
 
@@ -126,18 +152,16 @@ pub(crate) fn root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().to_path_buf())
 }
 
-pub(crate) fn helper(request: &Value, context: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn helper(request: &Value) -> Result<Value, String> {
     use std::io::Read;
     let input = serde_json::to_vec(request).map_err(|_| "Malformed request")?;
-    let limit = if context.is_some_and(|v| v["store"] == true) { (16 << 20) + 8192 } else { 65536 };
-    if input.len() > limit { return Err(r#"{"code":"request_too_large","error":"The request is too large.","params":{}}"#.into()); }
+    if input.len() > 65536 { return Err(r#"{"code":"request_too_large","error":"The request is too large.","params":{}}"#.into()); }
     let root = root();
     let bundled = root.join("python/python.exe");
     let python = std::env::var_os("STRIX_PYTHON").map(PathBuf::from)
         .unwrap_or_else(|| if bundled.is_file() { bundled } else { "python".into() });
     let mut cmd = Command::new(python);
     cmd.args(["-I","-B","-S"]).arg(root.join("tools/manager.py"));
-    if context.is_some() { cmd.arg("--native"); }
     cmd.current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
@@ -146,10 +170,6 @@ pub(crate) fn helper(request: &Value, context: Option<&Value>) -> Result<Value, 
     let mut child = cmd.spawn().map_err(|_| "The bundled manager could not start")?;
     let outcome = (|| {
         let mut pipe = child.stdin.take().ok_or("Manager pipe unavailable")?;
-        if let Some(ctx) = context {
-            serde_json::to_writer(&mut pipe,ctx).map_err(|_| "Manager pipe closed")?;
-            pipe.write_all(b"\n").map_err(|_| "Manager pipe closed")?;
-        }
         pipe.write_all(&input).map_err(|_| "Manager pipe closed")?;
         drop(pipe);
         let mut out = Vec::new();

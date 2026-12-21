@@ -13,8 +13,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager as m
-from mode_coordinator import Engines
-from brain_runtime_host import HostError
 
 def gguf(path):
     def s(text):
@@ -126,11 +124,8 @@ class ManagerTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name).resolve()   # long path names: the catalogue lists them resolved
-        self.context=dict(permit=True,owner=dict(host='inference',install_id=str(m.uuid.uuid4()),instance_id=str(m.uuid.uuid4())))
-        for p in (patch.object(m,'brain_home',return_value=self.root/'brain'),
-                  patch.object(m,'listener_matches',return_value=True),
-                  patch.object(Engines,'admission',side_effect=lambda mode,r,tid,admit:dict(admit=admit,in_flight=0))):
-            p.start();self.addCleanup(p.stop)
+        p=patch.object(m,'listener_matches',return_value=True)
+        p.start();self.addCleanup(p.stop)
         self.patcher=patch.object(m,'DATA',self.root/'state');self.patcher.start();self.addCleanup(self.patcher.stop)
         # RULITH_PORT, RULITH_HOST and RULITH_API_KEY override the network setting: none unless a test sets one
         env=patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith('RULITH_')},clear=True)
@@ -152,30 +147,65 @@ class ManagerTests(unittest.TestCase):
         for attr,value in (('RUNTIME',rt/'llama-server.exe'),('ROCM_BIN',rocm)):
             pat=patch.object(m,attr,value);pat.start();self.addCleanup(pat.stop)
     def native(self,op,data):
-        # These configuration tests simulate the live engine's save acknowledgement.
-        with patch.object(Engines,'save'), patch.object(Engines,'ready'):
-            result=m.host_request(op,data,self.context)
-            if op=='start':
-                m.host_request('host_finish_start',{},self.context)
-            return result
+        return m.handle(op,data)
 
     def test_metadata_skips_tokenizer_and_reads_later_fields(self):
         self.assertEqual(m.metadata(self.file)['qwen4exp.context_length'],32768)
 
-    def test_quit_after_a_failed_load_requires_a_verified_empty_installation(self):
-        from mode_coordinator import initial
-        journal = {**initial(), 'target': 'inference', 'state': 'blocked', 'owner': self.context['owner']}
-        m.atomic_json(self.root/'brain/config/brain/mode.json', journal)
-        with patch.object(Engines, 'current', return_value=(None, None)):
-            self.assertEqual(m.host_request('host_close', {}, self.context), {'status': 'stopped'})
-            tid = str(m.uuid.uuid4())
-            journal.update(state='waiting_ready', transition_id=tid, requests=[dict(op='start', request_id=tid)])
-            m.atomic_json(self.root/'brain/config/brain/mode.json', journal)
-            self.assertEqual(m.host_request('host_close', {}, self.context), {'status': 'stopped'})
-        with patch.object(Engines, 'current', side_effect=HostError('owner_unknown')):
-            with self.assertRaises(HostError) as caught:
-                m.host_request('host_close', {}, self.context)
-            self.assertEqual(caught.exception.code, 'owner_unknown')
+    def test_failed_start_does_not_block_next_load(self):
+        from types import SimpleNamespace
+        model=first_model()
+        ident={'pid':123,'exe':str(m.RUNTIME.resolve()),'birth':456}
+        with patch.object(m,'ROOT',self.root),patch.object(m,'process_identity',return_value=None), \
+             patch('socket.socket'),patch.object(m.subprocess,'Popen',return_value=SimpleNamespace(pid=123)):
+            with self.assertRaises(m.ManagerError) as caught:
+                m.handle('start',{'id':model['id'],'profile':{'mtp':False}})
+            self.assertEqual(caught.exception.code,'launch_failed')
+        with patch.object(m,'ROOT',self.root),patch.object(m,'process_identity',return_value=ident), \
+             patch('socket.socket'),patch.object(m.subprocess,'Popen',return_value=SimpleNamespace(pid=123)):
+            res=m.handle('start',{'id':model['id'],'profile':{'mtp':False}})
+            self.assertEqual(res['status'],'loading')
+            m.handle('stop',{})
+
+    def test_stop_persists_when_ready_and_skips_when_loading(self):
+        from types import SimpleNamespace
+        model=first_model()
+        ident={'pid':123,'exe':str(m.RUNTIME.resolve()),'birth':456}
+        class Res:
+            def __enter__(s): return s
+            def __exit__(s,*a): return False
+            def read(s,*a): return b'{"success": true}'
+        with patch.object(m,'ROOT',self.root),patch.object(m,'process_identity',return_value=ident) as proc_id, \
+             patch('socket.socket'),patch.object(m.subprocess,'Popen',return_value=SimpleNamespace(pid=123)):
+            # Ready server with disk prompt cache -> calls /strix/persist before stopping
+            m.handle('start',{'id':model['id'],'profile':{'mtp':False,'prompt_cache_disk':True}})
+            with patch.object(m,'http_json',return_value={'status':'ok'}), \
+                 patch.object(m.HTTP,'open',return_value=Res()) as http_open:
+                self.assertEqual(m.handle('stop',{}),{'status':'stopped'})
+            self.assertEqual(http_open.call_count,1)
+            self.assertTrue(http_open.call_args.args[0].full_url.endswith('/strix/persist'))
+            proc_id.assert_called_with(123,True,ident)
+            # Loading server with disk prompt cache -> skips /strix/persist and stops
+            m.handle('start',{'id':model['id'],'profile':{'mtp':False,'prompt_cache_disk':True}})
+            with patch.object(m,'http_json',side_effect=OSError('not ready')), \
+                 patch.object(m.HTTP,'open') as http_open:
+                self.assertEqual(m.handle('stop',{}),{'status':'stopped'})
+            http_open.assert_not_called()
+
+    def test_replace_stops_remembers_mmap_and_restarts_with_flag(self):
+        from types import SimpleNamespace
+        model=first_model()
+        ident={'pid':123,'exe':str(m.RUNTIME.resolve()),'birth':456}
+        with patch.object(m,'ROOT',self.root),patch.object(m,'process_identity',return_value=ident), \
+             patch.object(m,'http_json',side_effect=OSError('loading')), \
+             patch('socket.socket'),patch.object(m.subprocess,'Popen',return_value=SimpleNamespace(pid=123)):
+            m.handle('start',{'id':model['id'],'profile':{'mtp':False}})
+            res=m.handle('replace',{'reason':'loader'})
+            self.assertEqual(res['status'],'loading')
+            self.assertTrue(res.get('replaced'))
+            self.assertEqual(m.loader_of(model),'mmap')
+            m.handle('stop',{})
+            self.assertEqual(m.handle('replace',{'reason':'loader'}),{'status':'stopped'})
     def test_catalog_groups_shards_and_marks_missing(self):
         first=[x for x in m.catalog(True)['models'] if x['role']=='model'];self.assertEqual(len(first),1)
         self.assertEqual(first[0]['size'],self.file.stat().st_size*2)
@@ -509,9 +539,7 @@ class ManagerTests(unittest.TestCase):
             entry=dict(ProcessId=321,ExecutablePath=str(exe))
             with patch.object(m,'discover',return_value=[entry]),patch.object(m,'process_identity') as inspect:
                 self.assertNotIn('identity',m.state())
-                with self.assertRaises(HostError) as caught:
-                    self.native('stop',{})
-                self.assertEqual(caught.exception.code,'owner_busy')
+                self.assertEqual(m.handle('stop',{}),{'status':'stopped'})
                 inspect.assert_not_called()
 
     def test_defaults_are_the_measured_configuration_per_architecture(self):
@@ -1038,8 +1066,6 @@ class ManagerTests(unittest.TestCase):
             with patch.object(m,'http_json',side_effect=m.urllib.error.URLError('no listener')),patch('socket.socket',Sock):
                 with self.assertRaises(m.ManagerError) as caught:self.native('start',{'id':model['id'],'profile':{'mtp':False}})
                 self.assertEqual((caught.exception.code,bound),('port_busy',[('0.0.0.0',13305),('127.0.0.1',13305)]))
-                # Clear failed launch intent before simulating an independent start.
-                (self.root/'brain/config/brain/mode.json').unlink()
                 # an address RULITH_HOST names that this PC does not have is not a busy port
                 bound.clear()
                 with patch.dict(m.os.environ,{'RULITH_HOST':'192.168.1.9'}),self.assertRaises(m.ManagerError) as caught:
@@ -1433,5 +1459,25 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(m.loader_of(self.model),'mmap')
         args=m.argv(self.model,cfg)
         self.assertEqual(args[args.index('--load-mode')+1],'mmap');self.assertEqual(args[args.index('--lazy-mode')+1],'on')
+
+    def test_missing_paths_report_manager_errors(self):
+        with self.assertRaises(m.ManagerError) as err:
+            m.handle('roots',{'roots':[str(self.root/'missing-dir')]})
+        self.assertEqual(err.exception.code,'root_missing')
+
+        with self.assertRaises(m.ManagerError) as err:
+            m.validate_profile({'vision':True,'mmproj':str(self.root/'models'/'missing-mmproj.gguf'),'mtp':False},self.model)
+        self.assertEqual(err.exception.code,'mmproj_path')
+
+        missing_path=Path(self.model['path'])
+        with self.assertRaises(m.ManagerError) as err:
+            m.checked_file(self.root/'models'/'nonexistent.gguf')
+        self.assertEqual(err.exception.code,'model_unlisted')
+
+        m.catalog(True)
+        missing_path.unlink()
+        with self.assertRaises(m.ManagerError) as err:
+            m.model_by_id(self.model['id'])
+        self.assertEqual(err.exception.code,'model_unlisted')
 
 if __name__=='__main__':unittest.main()

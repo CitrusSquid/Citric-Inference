@@ -42,7 +42,7 @@ JAN = Path(ARGS[0]).resolve() if ARGS else ROOT / 'src/jan'
 # setup screen, the chat header's model state, the app-wide status poll, and the canned answers the
 # browser preview uses (fixtures.ts, imported only by development builds).
 UI_FILES = ('StrixLlamaPage.tsx', 'ModelsView.tsx', 'DownloadsView.tsx', 'ConfigurationView.tsx', 'LogsView.tsx', 'Welcome.tsx',
-            'ModelState.tsx', 'Sidebar.tsx', 'BrainHost.tsx', 'brainBridge.ts', 'StrixLlamaSync.tsx', 'parts.tsx', 'store.ts', 'status.ts',
+            'ModelState.tsx', 'Sidebar.tsx', 'StrixLlamaSync.tsx', 'parts.tsx', 'store.ts', 'status.ts',
             'attachments.ts', 'compact.ts', 'dates.ts', 'downloads.ts', 'fixtures.ts', 'tray.ts', 'strixllama.css', 'rulith-theme.css')
 # NSIS setup hooks (Tauri's bundle.windows.nsis.installerHooks), run before the files are laid down
 NSIS_HOOKS = r"""Var LegacyDir
@@ -133,7 +133,8 @@ Var MovedFrom
 ; The installed host verifies process ownership and completes its save barrier.
 ; An older installation must finish running before its files can be replaced.
 !macro RULITH_PREPARE_REMOVAL
-  ${If} ${FileExists} "$INSTDIR\runtime\tools\mode_coordinator.py"
+  ${If} ${FileExists} "$INSTDIR\rulith-inference.exe"
+  ${AndIf} ${FileExists} "$INSTDIR\runtime\tools\manager.py"
     nsExec::Exec '"$INSTDIR\rulith-inference.exe" --prepare-uninstall'
     Pop $0
     ${If} $0 != 0
@@ -274,78 +275,84 @@ def desktop_lock_files(native):
                          encoding='utf-8', newline='\n')
 
 
-def brain_desktop():
+def desktop_lifecycle():
     native = JAN / 'src-tauri'
     lib = native / 'src/lib.rs'
-    module = HERE / 'brain_host.rs'
-    if module.is_file():
-        shutil.copyfile(module, native / 'src/brain_host.rs')
+    for stale in (
+        native / 'src/brain_host.rs',
+        JAN / 'web-app/src/routes/brain.tsx',
+        native / 'capabilities/brain-host.json',
+        native / 'permissions/brain-host.json',
+        native / 'capabilities/desktop-commands.json',
+        native / 'permissions/desktop-commands.json',
+        JAN / 'web-app/src/components/strixllama/BrainHost.tsx',
+        JAN / 'web-app/src/components/strixllama/brainBridge.ts',
+    ):
+        if stale.is_file():
+            stale.unlink()
 
-    route = JAN / 'web-app/src/routes/brain.tsx'
-    route.write_text("import { createFileRoute } from '@tanstack/react-router'\n"
-                     "import BrainHost from '@/components/strixllama/BrainHost'\n"
-                     "export const Route = createFileRoute('/brain')({ component: BrainHost })\n",
-                     encoding='utf-8', newline='\n')
-    replace_once(lib, 'mod strixllama;', 'mod strixllama;\n#[cfg(windows)]\nmod brain_host;')
-    commands = ['brain_host_' + op for op in ('mode', 'setup', 'mount', 'unmount', 'call')]
-    update_command = 'brain_host_prepare_update'
-    marker = '    // Desktop: include updater commands\n'
-    replace_once(lib, marker + '    #[cfg(not(any(target_os = "android", target_os = "ios")))]',
-                 '    #[cfg(windows)]\n'
-                 '    let app_builder = app_builder.invoke_handler(invoke_commands_with_extras![\n'
-                 + ''.join('        brain_host::' + cmd + ',\n' for cmd in commands)
-                 + '        brain_host_prepare_update,\n'
-                 '        core::updater::commands::check_for_app_updates,\n'
-                 '        core::updater::commands::is_update_available,\n'
-                 '    ]);\n' + marker + '    #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]')
-
-    # Defining an app permission opts all existing app commands in to Tauri's ACL.
-    # Preserve the existing local desktop commands separately from the main-window grant.
-    text = lib.read_text(encoding='utf-8')
-    handlers = re.findall(r'(?:generate_handler!|invoke_commands_with_extras!)\[(.*?)\]', text, re.S)
-    existing = set()
-    for handler in handlers:
-        existing.update(re.findall(r'^\s*(?:[\w]+::)*(\w+),\s*$', handler, re.M))
-    legacy = sorted(existing.difference(commands + [update_command]))
-    if (any(cmd.startswith('brain_host_') for cmd in legacy)
-            or not {'confirm_exit', 'settings_get', 'strixllama_request', 'read_logs'}.issubset(legacy)):
-        raise RuntimeError('Desktop command registration changed')
     def write_config(path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8', newline='\n')
-    # The app command grants are local-only, separately from upstream plugin grants.
-    for name, allowed, windows in [('desktop-commands', legacy, ['*']),
-                                   ('brain-host', commands + [update_command], ['main'])]:
-        write_config(native / 'permissions' / (name + '.json'), {
-            'permission': [{'identifier': 'allow-' + name, 'description': 'Local desktop commands.',
-                            'commands': {'allow': allowed}}]})
-        write_config(native / 'capabilities' / (name + '.json'), {
-            'identifier': name, 'description': 'Trusted local desktop documents.',
-            'local': True, 'windows': windows, 'permissions': ['allow-' + name]})
+
     path = native / 'tauri.conf.json'
     config = json.loads(path.read_text(encoding='utf-8'))
     security = config['app']['security']
-    security['csp']['frame-src'] = 'https://brain-ui.rulith.invalid'
-    for name in ('desktop-commands', 'brain-host'):
-        if name not in security['capabilities']:
-            security['capabilities'].append(name)
+    if isinstance(security.get('csp'), dict) and security['csp'].get('frame-src') == 'https://brain-ui.rulith.invalid':
+        del security['csp']['frame-src']
+    if isinstance(security.get('capabilities'), list):
+        security['capabilities'] = [c for c in security['capabilities'] if c not in ('brain-host', 'desktop-commands')]
     write_config(path, config)
 
+    # Remove any prior Brain registrations before applying the direct lifecycle command.
+    text = lib.read_text(encoding='utf-8')
+    text = text.replace('#[cfg(windows)]\nmod brain_host;\n', '')
+    for cmd in ('brain_host_mode', 'brain_host_setup', 'brain_host_mount', 'brain_host_unmount', 'brain_host_call'):
+        text = text.replace(f'        brain_host::{cmd},\n', '')
+    text = text.replace('        brain_host_prepare_update,\n', '        strixllama_prepare_update,\n')
+    lib.write_text(text, encoding='utf-8', newline='\n')
+
+    update_command = 'strixllama_prepare_update'
+    marker = '    // Desktop: include updater commands\n'
+    text = lib.read_text(encoding='utf-8')
+    if update_command not in text:
+        replace_once(lib, marker + '    #[cfg(not(any(target_os = "android", target_os = "ios")))]',
+                     '    #[cfg(windows)]\n'
+                     '    let app_builder = app_builder.invoke_handler(invoke_commands_with_extras![\n'
+                     f'        {update_command},\n'
+                     '        core::updater::commands::check_for_app_updates,\n'
+                     '        core::updater::commands::is_update_available,\n'
+                     '    ]);\n' + marker + '    #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]')
+
     cargo = native / 'Cargo.toml'
-    if 'webview2-com = "0.38"' not in cargo.read_text(encoding='utf-8'):
+    cargo_text = cargo.read_text(encoding='utf-8')
+    if 'webview2-com = "0.38"\n' in cargo_text:
+        cargo_text = cargo_text.replace('webview2-com = "0.38"\n', '')
+        cargo.write_text(cargo_text, encoding='utf-8', newline='\n')
+    if 'windows = { version = "0.61"' not in cargo.read_text(encoding='utf-8'):
         replace_once(cargo, "[target.'cfg(windows)'.dependencies]\n",
                      "[target.'cfg(windows)'.dependencies]\n"
-                     'webview2-com = "0.38"\nwindows = { version = "0.61", features = ["Win32_System_Com"] }\n')
-    replace_once(cargo, 'features = ["Win32_System_Com"]',
-                 'features = ["Win32_System_Com", "Data_Xml_Dom", "UI_Notifications"]')
+                     'windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications"] }\n')
+    else:
+        cargo_text = cargo.read_text(encoding='utf-8')
+        cargo_text = cargo_text.replace(
+            'windows = { version = "0.61", features = ["Win32_System_Com", "Data_Xml_Dom", "UI_Notifications"] }',
+            'windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications"] }',
+        )
+        cargo_text = cargo_text.replace(
+            'windows = { version = "0.61", features = ["Win32_System_Com"] }',
+            'windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications"] }',
+        )
+        cargo.write_text(cargo_text, encoding='utf-8', newline='\n')
     desktop_lock_files(native)
-    # Keep the actual main window and its port alive until the coordinator permits exit.
+
+    # Keep the actual main window and its port alive until the server stops cleanly.
     helpers = '''#[cfg(windows)]
-async fn prepare_desktop_exit(app: &tauri::AppHandle, reason: &'static str) -> Result<(), String> {
-    let result = brain_host::prepare_exit(app, reason).await;
+async fn prepare_desktop_exit(app: &tauri::AppHandle, _reason: &'static str) -> Result<(), String> {
+    let result = strixllama::prepare_exit().await;
     if result.is_err() {
         desktop_tray::show(app);
-        let _ = app.emit_to("main", "brain-host-exit-failed", ());
+        let _ = app.emit_to("main", "strixllama-exit-failed", ());
     } else {
         core::app::settings_store::flush_settings();
     }
@@ -354,7 +361,7 @@ async fn prepare_desktop_exit(app: &tauri::AppHandle, reason: &'static str) -> R
 
 #[cfg(windows)]
 #[tauri::command]
-async fn brain_host_prepare_update(app: tauri::AppHandle) -> Result<(), String> {
+async fn strixllama_prepare_update(app: tauri::AppHandle) -> Result<(), String> {
     prepare_desktop_exit(&app, "update").await
 }
 
@@ -384,9 +391,8 @@ fn request_saved_exit(app: &tauri::AppHandle, code: i32) {
     text = lib.read_text(encoding='utf-8')
     start = text.find('#[cfg(windows)]\nasync fn prepare_desktop_exit(')
     previous = text[start:text.index(anchor)] if start >= 0 else ''
-    # A checkout may still have the pre-tray Brain save helpers. Refuse to
-    # replace a locally edited section between these two anchors.
-    if previous and previous != helpers and hashlib.sha256(previous.encode()).hexdigest() != \
+    # Replace an older Brain save helper if present, but refuse unrelated edits.
+    if previous and previous != helpers and 'brain_host::' not in previous and hashlib.sha256(previous.encode()).hexdigest() != \
             '27e769329a851d96c4dcdc390329ba55d040e610135490481191d7307378a0bf':
         raise RuntimeError(f'Desktop exit helpers changed: {lib}')
     replace_once(lib, previous + anchor, helpers + anchor)
@@ -456,16 +462,17 @@ pub async fn relaunch(app: AppHandle) -> Result<(), String> {
 ''' + old)
     updater = JAN / 'web-app/src/services/updater/tauri.ts'
     anchor = '// Store key for nonce seed'
+    text = updater.read_text(encoding='utf-8')
+    if 'brain_host_prepare_update' in text:
+        text = text.replace("invoke('brain_host_prepare_update')", "invoke('strixllama_prepare_update')")
+        text = text.replace("  try {\n    await update.install()\n  } catch (error) {\n    window.dispatchEvent(new Event('brain-host-update-failed'))\n    throw error\n  }\n",
+                            "  await update.install()\n")
+        updater.write_text(text, encoding='utf-8', newline='\n')
     replace_once(updater, anchor, '''async function installUpdate(update: Update, onProgress?: Parameters<Update['download']>[0]) {
   if (!IS_WINDOWS) return update.downloadAndInstall(onProgress)
   await update.download(onProgress)
-  await invoke('brain_host_prepare_update')
-  try {
-    await update.install()
-  } catch (error) {
-    window.dispatchEvent(new Event('brain-host-update-failed'))
-    throw error
-  }
+  await invoke('strixllama_prepare_update')
+  await update.install()
 }
 
 ''' + anchor)
@@ -484,7 +491,7 @@ def desktop_tray():
     setup = native / 'src/core/setup.rs'
     for module in ('desktop_tray', 'setup_exit'):
         shutil.copyfile(HERE / (module + '.rs'), native / 'src' / (module + '.rs'))
-    replace_once(lib, 'mod brain_host;', 'mod brain_host;\n#[cfg(windows)]\nmod desktop_tray;\n#[cfg(windows)]\nmod setup_exit;')
+    replace_once(lib, 'mod strixllama;', 'mod strixllama;\n#[cfg(windows)]\nmod desktop_tray;\n#[cfg(windows)]\nmod setup_exit;')
 
     # Keep the same desktop tray ID, icon, left-click listener and explicit Quit.
     for anchor in ('use tauri::{\n    menu::{Menu, MenuItem, PredefinedMenuItem},',
@@ -538,7 +545,7 @@ def desktop_tray():
     anchor = '        if let RunEvent::Exit = event {\n'
     replace_once(lib, anchor, anchor + '''            #[cfg(windows)]
             if !SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
-                if let Err(error) = brain_host::prepare_uninstall() {
+                if let Err(error) = strixllama::prepare_uninstall() {
                     log::warn!("Session ended before the engine finished saving: {error}");
                 }
             }
@@ -578,8 +585,6 @@ def desktop_tray():
 
 
 def main():
-    if not (HERE / 'brain_host.rs').is_file() and '--web-only' not in sys.argv:
-        raise RuntimeError('Missing integrations/jan/brain_host.rs; --web-only applies the desktop test overlay')
     shutil.copyfile(HERE / 'strixllama.rs', JAN / 'src-tauri/src/strixllama.rs')
     ui = JAN / 'web-app/src/components/strixllama'
     ui.mkdir(parents=True, exist_ok=True)
@@ -786,7 +791,7 @@ def main():
     concurrent_tools()
     brand(KEEP_DATA_DIR)
     brand_text()
-    brain_desktop()
+    desktop_lifecycle()
     desktop_tray()
     # Jan's own llama.cpp engine is not loaded at all. Left in, its extension downloads a Vulkan
     # backend on first start (llamacpp-b9967-win-vulkan..., seen in the download tray), starts an
