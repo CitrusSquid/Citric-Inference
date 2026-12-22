@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { clock, describeError, serverState, useStrixLlamaStatus } from './status'
 import { useModelStore } from './store'
-import { Notice, PageFooter, useTr } from './parts'
+import { Notice, useTr } from './parts'
 import ModelsView from './ModelsView'
 import ConfigurationView from './ConfigurationView'
 import LogsView from './LogsView'
@@ -70,7 +70,6 @@ export default function StrixLlamaPage({ view }: { view: View }) {
           {view === 'downloads' && <DownloadsView />}
           {view === 'configuration' && <ConfigurationView />}
           {view === 'logs' && <LogsView />}
-          {view !== 'logs' && <PageFooter />}
         </div>
       </main>
     </div>

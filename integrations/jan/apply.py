@@ -31,7 +31,7 @@ BINARY = 'citric-inference'
 REPO = 'CitrusSquid/Citric-Inference'
 # The publisher the installer registers the app under (Jan's configuration names Menlo Research, which
 # made Jan, not this build); the uninstall entry and the install-location key go under it.
-PUBLISHER = 'CitrusSquid'
+PUBLISHER = 'Citrus Squid'
 # Ours, not Jan's: the installer's file name, the uninstall entry and Settings › General show it.
 VERSION = '0.10.0'
 ARGS = [a for a in sys.argv[1:] if not a.startswith('-')]
@@ -215,6 +215,17 @@ def replace_once(path, old, new):
     if text.count(old) != 1:
         raise RuntimeError(f'Upstream source changed: {path}')
     path.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
+
+
+def replace_any_once(path, olds, new):
+    text = path.read_text(encoding='utf-8')
+    if new in text:
+        return
+    for old in olds:
+        if text.count(old) == 1:
+            path.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
+            return
+    raise RuntimeError(f'Upstream source changed: {path}')
 
 def desktop_lock_files(native):
     """Keep desktop lock checks working when Windows denies process listing."""
@@ -971,10 +982,14 @@ def brand(keep_data_dir=False):
         # migrate, and the migration deletes the file it copies. Pointed at Jan's directory, a
         # first run would carry off - and remove - an installed Jan's settings.
         constants = JAN / 'src-tauri/src/core/app/constants.rs'
-        replace_once(constants, 'pub const TAURI_BUNDLE_IDENTIFIER: &str = "jan.ai.app";',
-                     'pub const TAURI_BUNDLE_IDENTIFIER: &str = "dev.citrussquid.citric-inference";')
-        replace_once(constants, 'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "jan.ai.app");',
-                     'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "dev.citrussquid.citric-inference");')
+        replace_any_once(constants,
+                         ['pub const TAURI_BUNDLE_IDENTIFIER: &str = "jan.ai.app";',
+                          'pub const TAURI_BUNDLE_IDENTIFIER: &str = "dev.rulith.strixllama";'],
+                         'pub const TAURI_BUNDLE_IDENTIFIER: &str = "dev.citrussquid.citric-inference";')
+        replace_any_once(constants,
+                         ['assert_eq!(TAURI_BUNDLE_IDENTIFIER, "jan.ai.app");',
+                          'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "dev.rulith.strixllama");'],
+                         'assert_eq!(TAURI_BUNDLE_IDENTIFIER, "dev.citrussquid.citric-inference");')
     # The updater, pointed at this project's releases and this project's key. Jan's configuration named
     # Jan's endpoints and carried Jan's signing key, so an upstream release would have verified and installed
     # over this build - runtime and model pages gone - and up to 0.2.4 the updater was simply off. Since 0.2.5
@@ -1026,10 +1041,14 @@ def brand(keep_data_dir=False):
 
     # The tray icon's menu and tooltip are Rust string literals: "Open Jan" was still there in 0.2.5's first builds
     tray = JAN / 'src-tauri/src/core/setup.rs'
-    replace_once(tray, 'MenuItem::with_id(app.handle(), "open", "Open Jan", true, None::<&str>)?',
-                 f'MenuItem::with_id(app.handle(), "open", "Open {NAME}", true, None::<&str>)?')
-    replace_once(tray, '        .icon(app.default_window_icon().unwrap().clone())\n        .menu(&menu)\n',
-                 f'        .icon(app.default_window_icon().unwrap().clone())\n        .tooltip("{NAME}")\n        .menu(&menu)\n')
+    replace_any_once(tray,
+                     ['MenuItem::with_id(app.handle(), "open", "Open Jan", true, None::<&str>)?',
+                      'MenuItem::with_id(app.handle(), "open", "Open Rulith Inference", true, None::<&str>)?'],
+                     f'MenuItem::with_id(app.handle(), "open", "Open {NAME}", true, None::<&str>)?')
+    replace_any_once(tray,
+                     ['        .icon(app.default_window_icon().unwrap().clone())\n        .menu(&menu)\n',
+                      '        .icon(app.default_window_icon().unwrap().clone())\n        .tooltip("Rulith Inference")\n        .menu(&menu)\n'],
+                     f'        .icon(app.default_window_icon().unwrap().clone())\n        .tooltip("{NAME}")\n        .menu(&menu)\n')
 
     # The window title lives in the per-platform config, not in index.html and not in the main one -
     # this is the name in the title bar, which is the first thing anyone sees.
@@ -1041,7 +1060,7 @@ def brand(keep_data_dir=False):
         windows = pdata.get('app', {}).get('windows') or []
         changed = False
         for w in windows:
-            if w.get('title') == 'Jan':
+            if w.get('title') in ('Jan', 'Rulith Inference'):
                 w['title'] = NAME
                 changed = True
         # The runtime's folder was runtime\bin\hip-rocm101 up to 0.2.4 and is runtime\bin\hip since: a hook
@@ -1089,15 +1108,19 @@ def brand(keep_data_dir=False):
         pkg.write_text(json.dumps(scripts, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
 
     html = JAN / 'web-app/index.html'
-    replace_once(html, '<title>Jan</title>', f'<title>{NAME}</title>')
+    replace_any_once(html, ['<title>Jan</title>', '<title>Rulith Inference</title>'], f'<title>{NAME}</title>')
     # The splash: index.html shows /images/jan-logo.png (the waving hand) until the app mounts,
     # and two other places use the same file. One image replaces all three.
     shutil.copyfile(icons / 'icon.png', JAN / 'web-app/public/images/jan-logo.png')
-    # The sidebar and the welcome page show the mark small (24 and 40 px): the SVG stays sharp there.
+    # The sidebar and the welcome page show the Citrus Squid avatar icon.
+    if (icons / 'citric-icon.png').is_file():
+        shutil.copyfile(icons / 'citric-icon.png', JAN / 'web-app/public/images/citric-icon.png')
     shutil.copyfile(icons / 'rulith-icon.svg', JAN / 'web-app/public/images/rulith-icon.svg')
-    replace_once(html, '<img src="/images/jan-logo.png" alt="Jan Logo" data-tauri-drag-region />',
-                 f'<img src="/images/jan-logo.png" alt="{NAME}" data-tauri-drag-region />')
-    replace_once(html, 'Booting up Jan…', f'Starting {NAME}…')
+    replace_any_once(html,
+                     ['<img src="/images/jan-logo.png" alt="Jan Logo" data-tauri-drag-region />',
+                      '<img src="/images/jan-logo.png" alt="Rulith Inference" data-tauri-drag-region />'],
+                     f'<img src="/images/jan-logo.png" alt="{NAME}" data-tauri-drag-region />')
+    replace_any_once(html, ['Booting up Jan…', 'Starting Rulith Inference…'], f'Starting {NAME}…')
     replace_once(html, '        animation: wave 2s ease-in-out 2.5s infinite;\n',
                  '        animation: none;   /* strixllama: an owl does not wave */\n')
     # The name at the top of the sidebar - the native title bar is hidden behind Jan's own window
@@ -1121,8 +1144,10 @@ def brand(keep_data_dir=False):
     replace_once(header, "import { DownloadManagement } from '@/containers/DownloadManegement'\n",
                  "// strixllama: no download tray, so no DownloadManagement\n")
     # Jan capitalises a provider it has no title for: give ours its name.
-    replace_once(JAN / 'web-app/src/lib/utils.ts', "    case 'llamacpp':\n      return 'Llama.cpp'\n",
-                 f"    case '{SLUG}':\n      return '{NAME}'\n    case 'llamacpp':\n      return 'Llama.cpp'\n")
+    replace_any_once(JAN / 'web-app/src/lib/utils.ts',
+                     [f"    case '{SLUG}':\n      return 'Rulith Inference'\n    case 'llamacpp':\n      return 'Llama.cpp'\n",
+                      "    case 'llamacpp':\n      return 'Llama.cpp'\n"],
+                     f"    case '{SLUG}':\n      return '{NAME}'\n    case 'llamacpp':\n      return 'Llama.cpp'\n")
     # Two cards Jan shows a fresh install: "download Jan V3.5 for your device" fetches a model for
     # Jan's engine, which this build never loads, and the analytics consent asks about telemetry
     # that is not configured (no PostHog key) and would go to Jan's project if it were.
@@ -1145,13 +1170,13 @@ import re
 
 # The product name wherever a locale string names the product. Not \b: Japanese and Chinese run
 # straight into the word, and \w counts their characters as word characters.
-PRODUCT_WORD = re.compile(r'(?<![A-Za-z])Jan(?![A-Za-z])')
+PRODUCT_WORD = re.compile(r'(?<![A-Za-z])Jan(?![A-Za-z])|Rulith Inference')
 CREDITS = {
-    'en': (f"{NAME} is a fork of Rulith Inference (MIT, Copyright (c) 2026 Victor Shaw / Rulith) with Rulith Brain removed, "
+    'en': (f"{NAME} by {PUBLISHER} is a fork of Rulith Inference (MIT, Copyright (c) 2026 Victor Shaw / Rulith) with Rulith Brain removed, "
            "built on Jan by Menlo Research (Apache-2.0) with its own inference runtime and management pages in place of Jan's engines and providers.",
            "It runs on llama.cpp, TheRock ROCm and Tauri. NOTICE.md and the licence texts are in "
            "the runtime\\licenses folder of the install."),
-    'zh-CN': (f"{NAME} 是 Rulith Inference（MIT，Copyright (c) 2026 Victor Shaw / Rulith）移除 Rulith Brain 后的分叉，"
+    'zh-CN': (f"{NAME}（{PUBLISHER}）是 Rulith Inference（MIT，Copyright (c) 2026 Victor Shaw / Rulith）移除 Rulith Brain 后的分叉，"
               "基于 Menlo Research 的 Jan（Apache-2.0）构建，用自己的推理运行时和管理页面取代了 Jan 的引擎与模型提供商。",
               "底层依赖 llama.cpp、TheRock ROCm 与 Tauri。NOTICE.md 与各许可全文位于安装目录的 runtime\\licenses 文件夹。"),
 }
@@ -1185,6 +1210,8 @@ def brand_text():
                  JAN / 'web-app/src/hooks/useAssistant.ts'):
         text = path.read_text(encoding='utf-8')
         new = sentence.sub(description, text.replace("name: 'Jan',", f"name: '{NAME}',", 1)
+                           .replace("name: 'Rulith Inference',", f"name: '{NAME}',", 1)
+                           .replace("a.name = 'Rulith Inference'", f"a.name = '{NAME}'", 1)
                            .replace("avatar: '👋',", "avatar: '🦉',", 1)
                            .replace(date_line, "`")
                            .replace("          repeat_penalty: 1.12,\n", "")
@@ -1212,7 +1239,7 @@ def brand_text():
       assistants.forEach((a) => (a.id = a.id?.toString())) // new String("id") !== "id"
       // strixllama: the default assistant as a Jan build wrote it keeps Jan's name and wave on disk
       assistants.forEach((a) => {
-        if (a.id === 'jan' && a.name === 'Jan') {
+        if (a.id === 'jan' && (a.name === 'Jan' || a.name === 'Rulith Inference')) {
           a.name = '""" + NAME + """'
           a.description = '""" + description + """'
         }
@@ -1232,8 +1259,11 @@ def brand_text():
 """)
 
     # The update prompt's release notes come from GitHub's list of releases: this project's, not Jan's
-    replace_once(JAN / 'web-app/src/hooks/useReleaseNotes.ts', "'https://api.github.com/repos/janhq/jan/releases'",
-                 f"'https://api.github.com/repos/{REPO}/releases'")
+    replace_any_once(JAN / 'web-app/src/hooks/useReleaseNotes.ts',
+                     ["'https://api.github.com/repos/janhq/jan/releases'",
+                      "'https://api.github.com/repos/rulith-dev/rulith-inference/releases'",
+                      "'https://api.github.com/repos/rulith-dev/strixllama/releases'"],
+                     f"'https://api.github.com/repos/{REPO}/releases'")
     # Installing an update replaces runtime\bin\hip, which the model server holds open: stop it first, through
     # the manager, so the conversations in memory are written to the disk tier as on any unload. The setup's
     # pre-install hook stops one that is still running (a manual install over a running app).

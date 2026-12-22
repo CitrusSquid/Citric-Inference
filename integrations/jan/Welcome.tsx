@@ -5,7 +5,7 @@ import { Download, FolderOpen, LoaderCircle, Play, RefreshCw, RotateCw } from 'l
 import { Button } from '@/components/ui/button'
 import { gb, describeError, serverState, useStrixLlamaStatus } from './status'
 import { useModelStore } from './store'
-import { Label, Notice, PageFooter, useTr } from './parts'
+import { Label, Notice, useTr } from './parts'
 import { ModelFolders } from './ModelsView'
 
 // In place of Jan's setup screen, which offers to download Jan's own model: shown until the chat has a model
@@ -29,7 +29,7 @@ export default function Welcome() {
     <div className="flex h-full w-full flex-col overflow-y-auto">
       <div className="mx-auto flex w-full max-w-[640px] flex-1 flex-col justify-center px-6 py-10">
         <div className="mb-6 flex items-center gap-3">
-          <img src="/images/rulith-icon.svg" alt="" className="size-10" />
+          <img src="/images/citric-icon.png" alt="Citric Inference" className="size-10" />
           <div>
             <h1 className="text-lg font-semibold text-foreground">{tr('welcome.title')}</h1>
             <p className="text-xs text-muted-foreground">{tr('welcome.subtitle')}</p>
@@ -88,7 +88,6 @@ export default function Welcome() {
             </>
           )}
         </section>
-        <PageFooter />
       </div>
       <ModelFolders open={folders} onOpenChange={setFolders} />
     </div>

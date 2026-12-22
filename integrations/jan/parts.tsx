@@ -195,25 +195,3 @@ export function RowAction({ children, onClick, disabled }: { children: ReactNode
     </button>
   )
 }
-
-// The line at the foot of every page, as Rulith's console has it
-export function PageFooter() {
-  const tr = useTr()
-  const links: [string, string][] = [
-    ['rulith.ai', 'https://rulith.ai'],
-    [tr('footer.source'), 'https://github.com/rulith-dev/rulith-inference'],
-    [tr('footer.guide'), 'https://github.com/rulith-dev/rulith-inference/blob/main/docs/getting-started.md'],
-    [tr('footer.licenses'), 'https://github.com/rulith-dev/rulith-inference/blob/main/NOTICE.md'],
-  ]
-  return (
-    <footer className="mt-8 border-t pt-4 text-xs text-muted-foreground">
-      <span className="font-semibold uppercase tracking-wide">Rulith Inference</span> · {tr('footer.madeBy')} ·{' '}
-      {links.map(([label, url], i) => (
-        <span key={url}>
-          <button type="button" className="text-[var(--rl-blue)] hover:underline" onClick={() => openExternal(url)}>{label}</button>
-          {i < links.length - 1 && ' · '}
-        </span>
-      ))}
-    </footer>
-  )
-}

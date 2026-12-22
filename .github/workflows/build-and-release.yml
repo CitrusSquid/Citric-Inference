@@ -1,0 +1,100 @@
+name: Build and Release Citric Inference
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout Citric Inference
+        uses: actions/checkout@v4
+
+      - name: Checkout Jan v0.8.4 shell
+        uses: actions/checkout@v4
+        with:
+          repository: janhq/jan
+          ref: v0.8.4
+          path: src/jan
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python image dependencies
+        run: python -m pip install --upgrade pip pillow numpy
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Enable Corepack (Yarn)
+        run: corepack enable
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/jan/src-tauri
+
+      - name: Generate Citric Inference icons
+        run: python integrations/jan/make_icons.py
+
+      - name: Apply Citric Inference integration to Jan
+        run: python integrations/jan/apply.py src/jan
+
+      - name: Install frontend dependencies
+        working-directory: src/jan
+        run: yarn install --immutable || yarn install
+
+      - name: Build Windows NSIS installer
+        working-directory: src/jan
+        run: yarn build:tauri --bundles nsis
+
+      - name: Stage release artifacts and generate update manifest
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
+          $nsisDir = "src/jan/src-tauri/target/release/bundle/nsis"
+          Get-ChildItem "$nsisDir\*.exe" | Copy-Item -Destination dist/release/
+          Get-ChildItem "$nsisDir\*.sig" -ErrorAction SilentlyContinue | Copy-Item -Destination dist/release/
+          $setup = Get-ChildItem "dist/release/*_x64-setup.exe" | Select-Object -First 1
+          if ($setup -and (Test-Path "$($setup.FullName).sig")) {
+            python tools/make_update_manifest.py $setup.FullName --mirror "" --out dist/release/latest.json
+          } else {
+            Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY not set or .sig missing; skipping latest.json generation."
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: citric-inference-windows-x64
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.10.0-{0}', github.run_number) }}
+          name: Citric Inference ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.10.0-{0}', github.run_number) }}
+          generate_release_notes: true
+          make_latest: 'true'
+          files: dist/release/*

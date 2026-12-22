@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils'
 import { useAppUpdater } from '@/hooks/useAppUpdater'
 import { gb, modelLabel, serverState, useStrixLlamaStatus, type Model } from './status'
 import { useModelStore, useNextModel } from './store'
-import { StateDot, StatePill, openExternal, useTr } from './parts'
+import { StateDot, StatePill, useTr } from './parts'
 import { trayState } from './tray'
 
 // Jan's sidebar in the shape of Rulith's: the product's mark at the top, the model pages as their own group
@@ -19,10 +19,10 @@ import { trayState } from './tray'
 export function SidebarBrand() {
   return (
     <div className="flex min-w-0 items-center gap-2.5 pl-1.5">
-      <img src="/images/rulith-icon.svg" alt="" className="size-6 shrink-0" />
+      <img src="/images/citric-icon.png" alt="Citric Inference" className="size-6 shrink-0" />
       <div className="min-w-0 leading-tight">
         <div className="truncate text-[13px] font-semibold uppercase tracking-wide">Citric Inference</div>
-        <div className="truncate text-[11px] text-muted-foreground">fork of Rulith Inference</div>
+        <div className="truncate text-[11px] text-muted-foreground">by Citrus Squid</div>
       </div>
     </div>
   )
@@ -126,7 +126,6 @@ export function ModelPanel() {
           <Settings className="size-3.5" />{tr('panel.settings')}
         </Link>
         <span className="flex items-center gap-2 text-muted-foreground">
-          <button type="button" className="hover:text-foreground" onClick={() => openExternal('https://github.com/CitrusSquid/Citric-Inference/blob/main/docs/getting-started.md')}>{tr('panel.guide')} ↗</button>
           {updateState.isUpdateAvailable ? (
             // a newer release verified by the updater: open its prompt (release notes, Update) again
             <button type="button" title={tr('panel.updateTitle', { version: updateState.updateInfo?.version ?? '' })}

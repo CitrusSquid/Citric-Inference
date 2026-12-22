@@ -45,7 +45,6 @@
   "panel": {
     "title": "模型服务",
     "settings": "设置",
-    "guide": "使用指南",
     "choose": "选择要运行的模型",
     "noModel": "没有模型文件",
     "switchLabel": "运行模型",
@@ -55,9 +54,8 @@
     "updateTitle": "Citric Inference {{version}} 可以更新了"
   },
   "footer": {
-    "madeBy": "基于 Rulith Inference 修改",
+    "madeBy": "by Citrus Squid",
     "source": "源代码",
-    "guide": "使用指南",
     "licenses": "许可"
   },
   "tabs": {
@@ -153,7 +151,17 @@
     "summary": "{{count}} 个文件 · {{size}}",
     "readOnly": "模型文件只读，不会被改动",
     "switch": "切换",
-    "download": "下载模型"
+    "download": "下载模型",
+    "newCategory": "新建分类",
+    "newCategoryTitle": "新建分类",
+    "newCategoryDescription": "创建一个用于整理模型库的分类。",
+    "categoryNamePlaceholder": "分类名称",
+    "createCategory": "创建",
+    "deleteCategory": "删除分类",
+    "dragToReorder": "拖动以排序或移动到其他分类",
+    "dropHere": "将模型拖到此处",
+    "categoryEmpty": "此分类下暂无模型。",
+    "categoryExists": "已存在同名分类。"
   },
   "config": {
     "noModel": "还没有可配置的模型。请先在「模型库」里添加模型文件夹。",

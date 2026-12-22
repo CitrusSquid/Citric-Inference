@@ -1,115 +1,119 @@
 #!/usr/bin/env python3
-"""Generate the Rulith Inference application icon: SVG source, PNGs, a Windows .ico and a macOS .icns.
+"""Generate the Citric Inference application icon from avatar-source.jpg.
 
     python integrations/jan/make_icons.py [OUT_DIR]     # default: integrations/jan/icons/
 
-The mark is a white capital R on a rounded square with a diagonal blue gradient, #3B82F6 at the
-top left to #1E3A8A at the bottom right (picked 10-18; it replaced the green owl of 0.2.5-0.5.x).
-White on blue keeps the contrast high in both the light and the dark theme, since the tile carries
-its own background.
-
-Every size is rendered from the same vector paths (100-unit viewBox) with 8x8 supersampling and a
-box filter in premultiplied alpha, so a 16 px icon is as crisp as the 512 px one - no size is a
-downscale of another. Needs Pillow and numpy.
+Produces crisp multi-size PNGs, a Windows .ico, a macOS .icns, citric-icon.png, and an SVG wrapper
+(rulith-icon.svg) from the Citrus Squid avatar by removing the outer black background with an
+edge-seeded flood fill while preserving dark outlines, pupils, and eyes. Needs Pillow and numpy.
 """
+import base64
+import collections
+import io
 import os
 import struct
 import sys
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SOURCE = os.path.join(HERE, "icons", "avatar-source.jpg")
 
-TOP_LEFT = (0x3B, 0x82, 0xF6)
-BOTTOM_RIGHT = (0x1E, 0x3A, 0x8A)
-WHITE = (0xFF, 0xFF, 0xFF)
-VIEW = 100.0
-RADIUS = 22.0
-SHIFT = (-3.0, 0.0)                       # the R sits optically centred with translate(-3 0)
-SS = 8                                    # supersampling factor per axis
-
-# the R, evenodd: the body with its counter as a hole, plus the leg
-BODY = "M30 22H56C68 22 76 30 76 40C76 48.5 71 54.5 63.5 56.5L49.5 58H44V78H30Z"
-COUNTER = "M44 33.5V47H55.5C59.5 47 62 44.3 62 40.25C62 36.2 59.5 33.5 55.5 33.5Z"
-LEG = "M49.5 58L63.5 56.5L77 78H61.5Z"
-
-
-def path_points(d, steps=64):
-    """Polygon for an absolute M/L/H/V/C/Z path (the only commands the mark uses)."""
-    import re
-    toks = re.findall(r"[MLHVCZ]|-?\d+(?:\.\d+)?", d)
-    pts, i, cmd = [], 0, None
-    x = y = 0.0
-    while i < len(toks):
-        if toks[i].isalpha():
-            cmd = toks[i]
-            i += 1
-            if cmd == "Z":
-                continue
-        if cmd in ("M", "L"):
-            x, y = float(toks[i]), float(toks[i + 1])
-            i += 2
-            pts.append((x, y))
-        elif cmd == "H":
-            x = float(toks[i])
-            i += 1
-            pts.append((x, y))
-        elif cmd == "V":
-            y = float(toks[i])
-            i += 1
-            pts.append((x, y))
-        elif cmd == "C":
-            x1, y1, x2, y2, x3, y3 = (float(t) for t in toks[i:i + 6])
-            i += 6
-            for k in range(1, steps + 1):
-                t = k / steps
-                u = 1 - t
-                pts.append((u ** 3 * x + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t ** 3 * x3,
-                            u ** 3 * y + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * y3))
-            x, y = x3, y3
-        else:
-            raise ValueError("unsupported path command %r" % cmd)
-    return pts
+# What Tauri's bundle.icon list and the Windows Store tiles expect
+NAMED = {
+    32: "32x32.png",
+    64: "64x64.png",
+    128: "128x128.png",
+    256: "128x128@2x.png",
+    512: "icon.png",
+}
+TILES = {
+    30: "Square30x30Logo.png",
+    44: "Square44x44Logo.png",
+    71: "Square71x71Logo.png",
+    89: "Square89x89Logo.png",
+    107: "Square107x107Logo.png",
+    142: "Square142x142Logo.png",
+    150: "Square150x150Logo.png",
+    284: "Square284x284Logo.png",
+    310: "Square310x310Logo.png",
+    50: "StoreLogo.png",
+}
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICNS_SIZES = (16, 32, 64, 128, 256, 512)
 
 
-def render(size):
-    """A size x size RGBA image of the icon."""
-    n = size * SS
-    k = n / VIEW
+def cutout_avatar(source_path, pad_ratio=0.05):
+    """Load avatar image, remove outer black background via flood fill, trim and center on square."""
+    im = Image.open(source_path).convert("RGB")
+    arr = np.asarray(im, dtype=np.uint8)
+    h, w, _ = arr.shape
 
-    def poly(d, dx=0.0, dy=0.0):
-        return [((px + dx) * k, (py + dy) * k) for px, py in path_points(d)]
+    # Identify near-black pixels (JPEG artifacts around pure black can reach ~18-24)
+    lum = arr.max(axis=2)
+    is_dark = lum <= 28
 
-    tile = Image.new("L", (n, n), 0)
-    ImageDraw.Draw(tile).rounded_rectangle((0, 0, n - 1, n - 1), radius=RADIUS * k, fill=255)
-    glyph = Image.new("L", (n, n), 0)
-    g = ImageDraw.Draw(glyph)
-    g.polygon(poly(BODY, *SHIFT), fill=255)
-    g.polygon(poly(COUNTER, *SHIFT), fill=0)
-    g.polygon(poly(LEG, *SHIFT), fill=255)
+    # Edge-seeded BFS flood fill so dark interior details (eyes, outlines) stay opaque
+    bg = np.zeros((h, w), dtype=bool)
+    q = collections.deque()
 
-    a = np.asarray(tile, dtype=np.float32) / 255.0
-    w = np.asarray(glyph, dtype=np.float32) / 255.0
-    # linearGradient x1=0 y1=0 x2=1 y2=1 on a square: t = (x + y) / 2 in unit coordinates
-    c = (np.arange(n, dtype=np.float32) + 0.5) / n
-    t = (c[None, :] + c[:, None]) / 2.0
-    out = np.empty((n, n, 4), dtype=np.float32)
-    for ch in range(3):
-        grad = TOP_LEFT[ch] + (BOTTOM_RIGHT[ch] - TOP_LEFT[ch]) * t
-        out[..., ch] = (grad * (1.0 - w) + WHITE[ch] * w) * a      # premultiplied
-    out[..., 3] = a
-    out = out.reshape(size, SS, size, SS, 4).mean(axis=(1, 3))
-    alpha = out[..., 3:4]
-    rgb = np.where(alpha > 0, out[..., :3] / np.maximum(alpha, 1e-6), 0.0)
-    px = np.concatenate([rgb, alpha * 255.0], axis=2)
-    return Image.fromarray(np.clip(np.rint(px), 0, 255).astype(np.uint8), "RGBA")
+    def push(y, x):
+        if 0 <= y < h and 0 <= x < w and not bg[y, x] and is_dark[y, x]:
+            bg[y, x] = True
+            q.append((y, x))
+
+    for x in range(w):
+        push(0, x)
+        push(h - 1, x)
+    for y in range(h):
+        push(y, 0)
+        push(y, w - 1)
+
+    while q:
+        y, x = q.popleft()
+        push(y - 1, x)
+        push(y + 1, x)
+        push(y, x - 1)
+        push(y, x + 1)
+
+    alpha = np.where(bg, 0, 255).astype(np.uint8)
+    alpha_img = Image.fromarray(alpha, mode="L")
+    # Gentle edge feathering for crisp anti-aliasing against light and dark taskbars
+    alpha_img = alpha_img.filter(ImageFilter.GaussianBlur(radius=0.8))
+    alpha_arr = np.asarray(alpha_img, dtype=np.float32) / 255.0
+    # Push solidly opaque core back to 1.0 and tiny noise to 0.0
+    alpha_arr = np.clip((alpha_arr - 0.12) / (0.88 - 0.12), 0.0, 1.0)
+    # Also ensure strictly background pixels remain transparent
+    alpha_u8 = np.rint(alpha_arr * 255.0).astype(np.uint8)
+
+    rgba = np.dstack([arr, alpha_u8])
+    cut = Image.fromarray(rgba, mode="RGBA")
+
+    # Trim tightly to non-transparent bounding box
+    bbox = cut.getbbox()
+    if bbox:
+        cut = cut.crop(bbox)
+
+    cw, ch = cut.size
+    side = max(cw, ch)
+    pad = int(round(side * pad_ratio))
+    canvas_size = side + 2 * pad
+    canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    canvas.paste(cut, ((canvas_size - cw) // 2, (canvas_size - ch) // 2), cut)
+    return canvas
 
 
-def png_bytes(size):
-    import io
+def render(master, size):
+    """Downscale master square RGBA image cleanly to size x size."""
+    if master.size == (size, size):
+        return master.copy()
+    return master.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def png_bytes(master, size):
     buf = io.BytesIO()
-    render(size).save(buf, "PNG", optimize=True)
+    render(master, size).save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
@@ -119,8 +123,17 @@ def ico(images):
     entries, blobs = b"", b""
     offset = len(head) + 16 * len(images)
     for size, data in images:
-        entries += struct.pack("<BBBBHHII", size if size < 256 else 0, size if size < 256 else 0,
-                               0, 0, 1, 32, len(data), offset)
+        entries += struct.pack(
+            "<BBBBHHII",
+            size if size < 256 else 0,
+            size if size < 256 else 0,
+            0,
+            0,
+            1,
+            32,
+            len(data),
+            offset,
+        )
         blobs += data
         offset += len(data)
     return head + entries + blobs
@@ -136,60 +149,47 @@ def icns(images):
     return b"icns" + struct.pack(">I", len(body) + 8) + body
 
 
-def hexc(col):
-    return "#%02X%02X%02X" % col
-
-
-def svg():
-    """The source of truth; also what the web app shows in the sidebar and on the welcome page."""
-    return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img">
-  <title>Rulith Inference</title>
-  <defs>
-    <linearGradient id="rulith-icon-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="{tl}"/>
-      <stop offset="1" stop-color="{br}"/>
-    </linearGradient>
-  </defs>
-  <rect width="100" height="100" rx="{r:g}" fill="url(#rulith-icon-bg)"/>
-  <g transform="translate({dx:g} {dy:g})" fill="#FFFFFF">
-    <path fill-rule="evenodd" d="{body}{counter}"/>
-    <path d="{leg}"/>
-  </g>
+def svg_wrapper(png_256_bytes):
+    """Wrap the 256x256 icon PNG in an SVG so any SVG image slot displays the Citrus Squid avatar."""
+    b64 = base64.b64encode(png_256_bytes).decode("ascii")
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
+  <title>Citric Inference</title>
+  <image href="data:image/png;base64,{b64}" x="0" y="0" width="256" height="256" preserveAspectRatio="xMidYMid meet"/>
 </svg>
-""".format(tl=hexc(TOP_LEFT), br=hexc(BOTTOM_RIGHT), r=RADIUS, dx=SHIFT[0], dy=SHIFT[1],
-           body=BODY, counter=COUNTER, leg=LEG)
-
-
-# what Tauri's bundle.icon list and the Windows Store tiles expect
-NAMED = {32: "32x32.png", 64: "64x64.png", 128: "128x128.png", 256: "128x128@2x.png", 512: "icon.png"}
-TILES = {30: "Square30x30Logo.png", 44: "Square44x44Logo.png", 71: "Square71x71Logo.png",
-         89: "Square89x89Logo.png", 107: "Square107x107Logo.png", 142: "Square142x142Logo.png",
-         150: "Square150x150Logo.png", 284: "Square284x284Logo.png", 310: "Square310x310Logo.png",
-         50: "StoreLogo.png"}
-ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-ICNS_SIZES = (16, 32, 64, 128, 256, 512)
+"""
 
 
 def main():
     out = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(HERE, "icons")
+    source = os.path.join(out, "avatar-source.jpg")
+    if not os.path.isfile(source):
+        source = DEFAULT_SOURCE
+    if not os.path.isfile(source):
+        raise FileNotFoundError(f"Avatar source image not found: {source}")
+
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "rulith-icon.svg"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(svg())
+    master = cutout_avatar(source, pad_ratio=0.04)
+
     cache = {}
 
     def get(size):
         if size not in cache:
-            cache[size] = png_bytes(size)
+            cache[size] = png_bytes(master, size)
         return cache[size]
 
     for size, name in list(NAMED.items()) + list(TILES.items()):
         with open(os.path.join(out, name), "wb") as f:
             f.write(get(size))
+    with open(os.path.join(out, "citric-icon.png"), "wb") as f:
+        f.write(get(256))
+    with open(os.path.join(out, "rulith-icon.svg"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(svg_wrapper(get(256)))
     with open(os.path.join(out, "icon.ico"), "wb") as f:
         f.write(ico([(s, get(s)) for s in ICO_SIZES]))
     with open(os.path.join(out, "icon.icns"), "wb") as f:
         f.write(icns([(s, get(s)) for s in ICNS_SIZES]))
-    print("wrote %d files to %s" % (len(NAMED) + len(TILES) + 3, out))
+
+    print("wrote %d icon files to %s" % (len(NAMED) + len(TILES) + 4, out))
 
 
 if __name__ == "__main__":

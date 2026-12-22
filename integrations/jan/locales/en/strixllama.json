@@ -45,7 +45,6 @@
   "panel": {
     "title": "Model server",
     "settings": "Settings",
-    "guide": "Guide",
     "choose": "Choose the model to run",
     "noModel": "No model files",
     "switchLabel": "Run a model",
@@ -55,9 +54,8 @@
     "updateTitle": "Citric Inference {{version}} is available"
   },
   "footer": {
-    "madeBy": "fork of Rulith Inference",
+    "madeBy": "by Citrus Squid",
     "source": "Source",
-    "guide": "Guide",
     "licenses": "Licenses"
   },
   "tabs": {
@@ -153,7 +151,17 @@
     "summary": "{{count}} files · {{size}}",
     "readOnly": "Model files are only read, never changed",
     "switch": "Switch",
-    "download": "Download a model"
+    "download": "Download a model",
+    "newCategory": "New Category",
+    "newCategoryTitle": "New category",
+    "newCategoryDescription": "Create a category to organize models in your library.",
+    "categoryNamePlaceholder": "Category name",
+    "createCategory": "Create",
+    "deleteCategory": "Delete category",
+    "dragToReorder": "Drag to reorder or move between categories",
+    "dropHere": "Drop a model here",
+    "categoryEmpty": "No models in this category.",
+    "categoryExists": "A category with that name already exists."
   },
   "config": {
     "noModel": "No model to configure yet. Add a model folder under Library.",
