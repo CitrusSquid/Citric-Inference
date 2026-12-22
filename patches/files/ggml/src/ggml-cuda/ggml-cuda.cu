@@ -2033,7 +2033,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool allow_mc = false) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -2050,8 +2050,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // G3.4: allow multi-column (up to 4) dense MMVQ gate+up+GLU fusion on RDNA3.5 (bias-less path only)
+    static const bool dense_glu_mc = !getenv("STRIX_MMVQ_DENSE_GLU_MC") || atoi(getenv("STRIX_MMVQ_DENSE_GLU_MC")) != 0;
+    const int max_dense_cols = (allow_mc && dense_glu_mc && GGML_CUDA_CC_IS_RDNA3_5(cc)) ? 4 : 1;
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] > max_dense_cols) {
         return false;
     }
 
@@ -6562,6 +6564,110 @@ static bool ggml_cuda_try_qkv_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph *
     return true;
 }
 
+// N7: decode/verify counterpart (t <= 4): quantize x to Q8_1 once and write q, k, v straight into out slices.
+static bool ggml_cuda_try_qkv_mmvq(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    static const bool enabled = !getenv("NEMO_QKV_MMVQ") || atoi(getenv("NEMO_QKV_MMVQ")) != 0;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    auto * q = graph->nodes[i];
+    const int64_t t = q->ne[1];
+    if (!enabled || t < 1 || t > 4 || !GGML_CUDA_CC_IS_RDNA3_5(cc) ||
+            !ctx.stream_context().concurrent_events.empty() ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT,
+                                                GGML_OP_MUL_MAT, GGML_OP_CONCAT }, { i + 4 })) {
+        return false;
+    }
+    auto * k = graph->nodes[i + 1];
+    auto * qk = graph->nodes[i + 2];
+    auto * v = graph->nodes[i + 3];
+    auto * out = graph->nodes[i + 4];
+    auto * x = q->src[1];
+    const int last = i + 4;
+    if (qk->src[0] != q || qk->src[1] != k || out->src[0] != qk || out->src[1] != v ||
+            qk->op_params[0] != 0 || out->op_params[0] != 0 || k->ne[0] != 9216 || v->ne[0] != 4608 ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != 3072 || x->ne[1] != t || !ggml_is_matrix(x) || !ggml_is_contiguous(x) ||
+            out->type != GGML_TYPE_F32 || out->ne[0] != 16896 || out->ne[1] != t || !ggml_is_matrix(out) || !ggml_is_contiguous(out) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 5, &last, 1)) {
+        return false;
+    }
+    for (auto * projection : { q, k, v }) {
+        const auto * w = projection->src[0];
+        if (projection->src[1] != x || projection->type != GGML_TYPE_F32 || projection->ne[1] != t ||
+                !ggml_is_matrix(projection) || !ggml_is_contiguous(projection) ||
+                projection->op_params[1] == GGML_HINT_SRC0_IS_HADAMARD || w->op != GGML_OP_NONE ||
+                w->type != GGML_TYPE_Q8_0 || w->ne[0] != 3072 || w->ne[1] != projection->ne[0] ||
+                !ggml_is_matrix(w) || !ggml_is_contiguous(w) || !ggml_backend_buffer_is_cuda(w->buffer) ||
+                ggml_cuda_mean4_ranges_overlap(w, out)) {
+            return false;
+        }
+    }
+    const ggml_tensor * src0s[3] = { q->src[0], k->src[0], v->src[0] };
+    const int64_t offsets[3] = { 0, 3072, 12288 };
+    ggml_cuda_mul_mat_vec_q_shared_y(ctx, x, 3, src0s, out, offsets);
+    return true;
+}
+
+// G3.5: batch 2 or 3 consecutive dense MMVQ projections sharing the same input (1 <= t <= 3) with one Q8_1 quant.
+static int ggml_cuda_try_shared_q8_mmvq(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    static const bool enabled = !getenv("STRIX_MMVQ_QKV_SHARE") || atoi(getenv("STRIX_MMVQ_QKV_SHARE")) != 0;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!enabled || !GGML_CUDA_CC_IS_RDNA3_5(cc) || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    auto * p0 = graph->nodes[i];
+    if (p0->op != GGML_OP_MUL_MAT || !(p0->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return 0;
+    }
+    auto * x = p0->src[1];
+    auto * w0 = p0->src[0];
+    if (!x || !w0 || x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x)) {
+        return 0;
+    }
+    const int64_t t = x->ne[1];
+    if (t < 1 || t > 3 || !ggml_is_quantized(w0->type) || !ggml_cuda_should_use_mmvq(w0->type, cc, t)) {
+        return 0;
+    }
+    int n_projs = 0;
+    const ggml_tensor * src0s[3];
+    ggml_tensor * dsts[3];
+    for (int k = 0; k < 3 && i + k < graph->n_nodes; ++k) {
+        auto * p = graph->nodes[i + k];
+        if (p->op != GGML_OP_MUL_MAT || !(p->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                p->src[1] != x || p->type != GGML_TYPE_F32 || !ggml_is_matrix(p) || !ggml_is_contiguous(p) ||
+                p->ne[1] != t || p->op_params[1] == GGML_HINT_SRC0_IS_HADAMARD) {
+            break;
+        }
+        const auto * w = p->src[0];
+        if (!w || w->type != w0->type || w->op != GGML_OP_NONE || !ggml_is_matrix(w) || !ggml_is_contiguous(w) ||
+                w->ne[0] != x->ne[0] || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||
+                ggml_cuda_mmb_supported_mm(w, x, p)) {
+            break;
+        }
+        src0s[n_projs] = w;
+        dsts[n_projs]  = p;
+        ++n_projs;
+    }
+    if (n_projs < 2) {
+        return 0;
+    }
+    // Never preempt a gate+up+GLU fusion right after the projections.
+    if (i + n_projs < graph->n_nodes && graph->nodes[i + n_projs]->op == GGML_OP_GLU) {
+        return 0;
+    }
+    for (int k = 0; k < n_projs; ++k) {
+        for (int j = 0; j < n_projs; ++j) {
+            if (ggml_cuda_mean4_ranges_overlap(src0s[k], dsts[j])) {
+                return 0;
+            }
+        }
+    }
+    const int outs[3] = { i, i + 1, i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(graph, i, n_projs, outs, n_projs)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_vec_q_shared_y_dsts(ctx, x, n_projs, src0s, dsts);
+    return n_projs - 1;
+}
+
 static int glim_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int index, const ggml_tensor * rms = nullptr) {
     auto ** nodes = graph->nodes + index;
     const auto * input = nodes[0]->src[1];
@@ -6668,8 +6774,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
-    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 3072 && ggml_cuda_try_qkv_mmq(*cuda_ctx, cgraph, i)) {
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 3072 &&
+            (ggml_cuda_try_qkv_mmq(*cuda_ctx, cgraph, i) || ggml_cuda_try_qkv_mmvq(*cuda_ctx, cgraph, i))) {
         return 4;
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && node->src[1] && node->src[1]->ne[1] <= 3) {
+        if (const int skip = ggml_cuda_try_shared_q8_mmvq(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
     }
 
     if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 6656 && node->ne[1] >= 128 && i + 4 < cgraph->n_nodes &&
@@ -7136,6 +7249,117 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 #endif
             ggml_cuda_mul_mat_q(*cuda_ctx, w, x, ids, node, cgraph->nodes[last]);
             return 5;
+        }
+    }
+
+    // N4b: decode/verify (ne[2] <= 16) fused tanh(x/16)*16 + relu^2 epilogue in MMVQ
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4 &&
+            node->ne[0] == 4096 && node->ne[2] >= 1 && node->ne[2] <= 16 && node->ne[1] == 10 && node->ne[3] == 1) {
+        static const bool mmvq_act = !getenv("NEMO_MMVQ_ACT") || atoi(getenv("NEMO_MMVQ_ACT")) != 0;
+        const int last = i + 5;
+        if (mmvq_act && ggml_cuda_should_fuse_mul_mat_vec_q(node) &&
+                ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+                ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_TANH &&
+                ggml_get_unary_op(cgraph->nodes[i + 4]) == GGML_UNARY_OP_RELU &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 1], 0) == 1.0f/16.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 3], 0) == 16.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 3], 1) == 0.0f &&
+                cgraph->nodes[last]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[last]) &&
+                ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, &last, 1)) {
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.glu_op   = GGML_GLU_OP_SWIGLU;
+            fusion_data.nemo_act = true;
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, node->src[0], node->src[1], node->src[2], cgraph->nodes[last], &fusion_data);
+            return 5;
+        }
+    }
+
+    // G4: fused Gemma 4 triple RMSNorm on attn_out (RMS_NORM -> MUL -> MUL -> SCALE -> MUL)
+    if (node->op == GGML_OP_RMS_NORM && i + 4 < cgraph->n_nodes) {
+        static const bool triple_norm = !getenv("STRIX_GEMMA4_TRIPLE_NORM") || atoi(getenv("STRIX_GEMMA4_TRIPLE_NORM")) != 0;
+        const int outs3[] = { i + 1, i + 2, i + 4 };
+        if (triple_norm &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 3]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 1]->src[0] == node &&
+                cgraph->nodes[i + 2]->src[0] == node &&
+                cgraph->nodes[i + 3]->src[0] == node &&
+                cgraph->nodes[i + 4]->src[0] == cgraph->nodes[i + 3] &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 3], 1) == 0.0f &&
+                node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[0]) &&
+                node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+                cgraph->nodes[i + 1]->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[i + 1]->src[1]) &&
+                cgraph->nodes[i + 2]->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[i + 2]->src[1]) &&
+                cgraph->nodes[i + 4]->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[i + 4]->src[1]) &&
+                cgraph->nodes[i + 1]->src[1]->ne[0] == node->src[0]->ne[0] && ggml_nelements(cgraph->nodes[i + 1]->src[1]) == node->src[0]->ne[0] &&
+                cgraph->nodes[i + 2]->src[1]->ne[0] == node->src[0]->ne[0] && ggml_nelements(cgraph->nodes[i + 2]->src[1]) == node->src[0]->ne[0] &&
+                cgraph->nodes[i + 4]->src[1]->ne[0] == node->src[0]->ne[0] && ggml_nelements(cgraph->nodes[i + 4]->src[1]) == node->src[0]->ne[0] &&
+                ggml_is_contiguous(cgraph->nodes[i + 1]) && ggml_is_contiguous(cgraph->nodes[i + 2]) && ggml_is_contiguous(cgraph->nodes[i + 4]) &&
+                cgraph->nodes[i + 1]->type == GGML_TYPE_F32 && cgraph->nodes[i + 2]->type == GGML_TYPE_F32 && cgraph->nodes[i + 4]->type == GGML_TYPE_F32 &&
+                ggml_node_has_n_uses(cgraph, i, 3) && ggml_node_has_n_uses(cgraph, i + 3, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, outs3, 3)) {
+            float eps = 0.0f;
+            memcpy(&eps, node->op_params, sizeof(float));
+            const float scale3 = ggml_get_op_params_f32(cgraph->nodes[i + 3], 0);
+            ggml_cuda_op_gemma4_triple_rms_norm(*cuda_ctx, node->src[0],
+                cgraph->nodes[i + 1]->src[1], cgraph->nodes[i + 2]->src[1], cgraph->nodes[i + 4]->src[1],
+                cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4], eps, scale3);
+            return 4;
+        }
+    }
+
+    // G4: fused Gemma 4 post-FFN epilogue:
+    //   RMS_NORM -> MUL(w_post2) -> ADD(cur_mlp) -> RMS_NORM -> MUL(w_post) -> ADD(attn_out) [-> MUL(out_scale)]
+    if (node->op == GGML_OP_RMS_NORM && i + 5 < cgraph->n_nodes) {
+        static const bool post_ffn = !getenv("STRIX_GEMMA4_POST_FFN") || atoi(getenv("STRIX_GEMMA4_POST_FFN")) != 0;
+        const bool has_os = (i + 6 < cgraph->n_nodes &&
+                             ggml_can_fuse_subgraph(cgraph, i,
+                                 { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL },
+                                 { i + 6 }) &&
+                             cgraph->nodes[i + 6]->src[0] == cgraph->nodes[i + 5] &&
+                             cgraph->nodes[i + 6]->src[1]->type == GGML_TYPE_F32 &&
+                             ggml_nelements(cgraph->nodes[i + 6]->src[1]) == 1);
+        const int n_ops = has_os ? 7 : 6;
+        const int last = i + n_ops - 1;
+        if (post_ffn && (has_os ||
+                ggml_can_fuse_subgraph(cgraph, i,
+                    { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD },
+                    { i + 5 }))) {
+            auto * n0 = node;
+            auto * m0 = cgraph->nodes[i + 1];
+            auto * a0 = cgraph->nodes[i + 2];
+            auto * n1 = cgraph->nodes[i + 3];
+            auto * m1 = cgraph->nodes[i + 4];
+            auto * a1 = cgraph->nodes[i + 5];
+            float eps0 = 0.0f, eps1 = 0.0f;
+            memcpy(&eps0, n0->op_params, sizeof(float));
+            memcpy(&eps1, n1->op_params, sizeof(float));
+            const ggml_tensor * cur_moe = n0->src[0];
+            const ggml_tensor * w_post2 = m0->src[1];
+            const ggml_tensor * cur_mlp = a0->src[0] == m0 ? a0->src[1] : a0->src[0];
+            const ggml_tensor * w_post  = m1->src[1];
+            const ggml_tensor * attn_out = a1->src[0] == m1 ? a1->src[1] : a1->src[0];
+            const ggml_tensor * out_scale = has_os ? cgraph->nodes[i + 6]->src[1] : nullptr;
+            ggml_tensor * dst = cgraph->nodes[last];
+            if (eps0 == eps1 && m0->src[0] == n0 && (a0->src[0] == m0 || a0->src[1] == m0) &&
+                    n1->src[0] == a0 && m1->src[0] == n1 && (a1->src[0] == m1 || a1->src[1] == m1) &&
+                    cur_moe->type == GGML_TYPE_F32 && cur_mlp->type == GGML_TYPE_F32 && attn_out->type == GGML_TYPE_F32 &&
+                    w_post2->type == GGML_TYPE_F32 && w_post->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(cur_moe) && ggml_is_contiguous(cur_mlp) && ggml_is_contiguous(attn_out) &&
+                    ggml_is_contiguous(w_post2) && ggml_is_contiguous(w_post) && ggml_is_contiguous(dst) &&
+                    cur_moe->ne[2] == 1 && cur_moe->ne[3] == 1 &&
+                    cur_moe->ne[0] * sizeof(float) <= 49152 &&
+                    ggml_are_same_shape(cur_moe, cur_mlp) && ggml_are_same_shape(cur_moe, attn_out) &&
+                    ggml_are_same_shape(cur_moe, dst) &&
+                    ggml_nelements(w_post2) == cur_moe->ne[0] && ggml_nelements(w_post) == cur_moe->ne[0] &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, &last, 1)) {
+                ggml_cuda_op_gemma4_post_ffn(*cuda_ctx, cur_moe, cur_mlp, attn_out, w_post2, w_post, out_scale, dst, eps0);
+                return n_ops - 1;
+            }
         }
     }
 
@@ -7610,7 +7834,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, /*allow_mc=*/true)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -7638,7 +7862,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
             static const int mmvq_gate_up = getenv("STRIX_MMVQ_GATE_UP") ? atoi(getenv("STRIX_MMVQ_GATE_UP")) : 1;
             const ggml_type gu_type = mmid->src[0]->type;
-            const bool gu_type_ok = mmvq_gate_up >= 2 || (mmvq_gate_up == 1 && (gu_type == GGML_TYPE_Q4_0 || gu_type == GGML_TYPE_Q8_0));
+            const bool gu_type_ok = mmvq_gate_up >= 2 || (mmvq_gate_up == 1 &&
+                    (gu_type == GGML_TYPE_Q4_0 || gu_type == GGML_TYPE_Q8_0 ||
+                     gu_type == GGML_TYPE_Q4_K || gu_type == GGML_TYPE_IQ4_XS || gu_type == GGML_TYPE_Q6_K));
             if (gu_type_ok && pair_ok && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_nodes, 1) &&
                 glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) && ggml_get_op_params_i32(glu, 1) == 0 &&
                 ggml_is_contiguous(mmid->src[0]) && ggml_is_contiguous(mmid->src[1]) &&

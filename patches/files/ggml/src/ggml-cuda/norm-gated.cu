@@ -168,3 +168,139 @@ void ggml_cuda_op_norm_gated(ggml_backend_cuda_context & ctx, const ggml_cuda_no
     else     ggml_cuda_kernel_launch(rms_rows_f32<false>, lp, (const float *) x->data, (const float *) m.w->data, (const float *) nullptr, (float *) m.dst->data,
         (int) x->ne[0], x->ne[1], x->ne[2], total, (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[2] / 4), (int64_t) (x->nb[3] / 4), m.eps, 1.0f, 0.0f);
 }
+
+// G4: one block per token row reduces sum(x^2) once and writes all three normed outputs.
+static __global__ void gemma4_triple_rms_norm_f32_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ w1,
+        const float * __restrict__ w2,
+        const float * __restrict__ w3,
+        float * __restrict__ d1,
+        float * __restrict__ d2,
+        float * __restrict__ d3,
+        int ncols, float eps, float scale3) {
+    const int row = blockIdx.x;
+    const float * xr = x + (int64_t) row * ncols;
+    float sum = 0.0f;
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        const float v = xr[col];
+        sum = fmaf(v, v, sum);
+    }
+    sum = warp_reduce_sum<32>(sum);
+    __shared__ float smem[8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < (blockDim.x >> 5) ? smem[lane] : 0.0f;
+        s = warp_reduce_sum<32>(s);
+        if (lane == 0) smem[0] = rsqrtf(s / (float) ncols + eps);
+    }
+    __syncthreads();
+    const float r = smem[0];
+    const float r3 = r * scale3;
+    float * o1 = d1 + (int64_t) row * ncols;
+    float * o2 = d2 + (int64_t) row * ncols;
+    float * o3 = d3 + (int64_t) row * ncols;
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        const float v = xr[col];
+        o1[col] = (v * r)  * w1[col];
+        o2[col] = (v * r)  * w2[col];
+        o3[col] = (v * r3) * w3[col];
+    }
+}
+
+void ggml_cuda_op_gemma4_triple_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * w2, const ggml_tensor * w3,
+        ggml_tensor * dst1, ggml_tensor * dst2, ggml_tensor * dst3, float eps, float scale3) {
+    const int ncols = (int) x->ne[0];
+    const int64_t nrows = ggml_nrows(x);
+    const dim3 grid((unsigned) nrows);
+    const dim3 block(256);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+    ggml_cuda_kernel_launch(gemma4_triple_rms_norm_f32_kernel, lp,
+        (const float *) x->data, (const float *) w1->data, (const float *) w2->data, (const float *) w3->data,
+        (float *) dst1->data, (float *) dst2->data, (float *) dst3->data, ncols, eps, scale3);
+}
+
+// G4: fused Gemma 4 post-FFN epilogue:
+//   t = rms_norm(cur_moe, eps) * w_post2 + cur_mlp
+//   out = rms_norm(t, eps) * w_post + attn_out
+//   if (out_scale) out *= *out_scale
+static __global__ void gemma4_post_ffn_f32_kernel(
+        const float * __restrict__ cur_moe,
+        const float * __restrict__ cur_mlp,
+        const float * __restrict__ attn_out,
+        const float * __restrict__ w_post2,
+        const float * __restrict__ w_post,
+        const float * __restrict__ out_scale,
+        float * __restrict__ dst,
+        int ncols, float eps) {
+    extern __shared__ float t_buf[];
+    const int row = blockIdx.x;
+    const float * mr = cur_moe  + (int64_t) row * ncols;
+    const float * sr = cur_mlp  + (int64_t) row * ncols;
+    const float * ar = attn_out + (int64_t) row * ncols;
+    float * dr       = dst      + (int64_t) row * ncols;
+
+    __shared__ float smem[8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    float sum1 = 0.0f;
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        const float v = mr[col];
+        sum1 = fmaf(v, v, sum1);
+    }
+    sum1 = warp_reduce_sum<32>(sum1);
+    if (lane == 0) smem[warp] = sum1;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < (blockDim.x >> 5) ? smem[lane] : 0.0f;
+        s = warp_reduce_sum<32>(s);
+        if (lane == 0) smem[0] = rsqrtf(s / (float) ncols + eps);
+    }
+    __syncthreads();
+    const float r1 = smem[0];
+
+    float sum2 = 0.0f;
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        const float t = (mr[col] * r1) * w_post2[col] + sr[col];
+        t_buf[col] = t;
+        sum2 = fmaf(t, t, sum2);
+    }
+    sum2 = warp_reduce_sum<32>(sum2);
+    if (lane == 0) smem[warp] = sum2;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < (blockDim.x >> 5) ? smem[lane] : 0.0f;
+        s = warp_reduce_sum<32>(s);
+        if (lane == 0) smem[0] = rsqrtf(s / (float) ncols + eps);
+    }
+    __syncthreads();
+    const float r2 = smem[0];
+    const float os = out_scale ? out_scale[0] : 1.0f;
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        float v = (t_buf[col] * r2) * w_post[col] + ar[col];
+        if (out_scale) v *= os;
+        dr[col] = v;
+    }
+}
+
+void ggml_cuda_op_gemma4_post_ffn(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * cur_moe, const ggml_tensor * cur_mlp, const ggml_tensor * attn_out,
+        const ggml_tensor * w_post2, const ggml_tensor * w_post, const ggml_tensor * out_scale,
+        ggml_tensor * dst, float eps) {
+    const int ncols = (int) cur_moe->ne[0];
+    const int64_t nrows = ggml_nrows(cur_moe);
+    const dim3 grid((unsigned) nrows);
+    const dim3 block(256);
+    const size_t shmem = (size_t) ncols * sizeof(float);
+    const ggml_cuda_kernel_launch_params lp(grid, block, shmem, ctx.stream());
+    ggml_cuda_kernel_launch(gemma4_post_ffn_f32_kernel, lp,
+        (const float *) cur_moe->data, (const float *) cur_mlp->data, (const float *) attn_out->data,
+        (const float *) w_post2->data, (const float *) w_post->data,
+        out_scale ? (const float *) out_scale->data : nullptr,
+        (float *) dst->data, ncols, eps);
+}

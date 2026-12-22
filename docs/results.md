@@ -70,6 +70,83 @@ started program for each run:
   With the DFlash drafter (`--spec-type draft-dflash`, the drafter file beside the model): **36 tok/s** on code, **45**
   on prose, **80** on a tool call. A 1,173-token picture prompt is read in 4.4 s.
 
+### Citric Inference vs Official Rulith v0.10.0 & Live Citric (2026-12-22)
+
+3-way benchmark comparing:
+- **Official Rulith `v0.10.0`**: rebuilt offline from git tag `v0.10.0` (217/217 patched files SHA-256 verified against `bootstrap/UPSTREAM.json`).
+- **Live Citric (`f9e05d9`)**: previously deployed runtime (`C:\LLM\Rulith Inference\runtime\bin\hip\llama-server.exe`).
+- **New Citric (this commit)**: NemoChonk N1–N7 (`active_cols=64`, built-in MTP `IQ4_XS` twin, `MMB` env flags, `MXFP4` R4 + fused act, sparse MQA prefill/decode + compact indexer, `WY` chunked GDN, `qkv` concat elimination) and Gemma 4 / MedGemma 2 G1–G6 (SWA tile bounds, RDNA3 `DKQ=512` FP32 accumulator fix with `STRIX_FA_WMMA_512=0` default, expanded `mmvq` + multi-column dense GLU + shared QKV, fused triple RMSNorm & post-FFN, extra `mmb.cu` quants, opt-in `STRIX_EXPERT_DECODE_Q6K`).
+
+**Setup:** Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`), Windows 11, ROCm SDK `10.2.0a20260925` (bundled SDK DLLs beside each binary). `llama-server` with `-c 16384 -b 2048 -ub 2048 -t 16 -fa on -np 1 --no-mmproj`, real English technical prose sliced to exact 2K/8K token counts via `/tokenize`, `temperature=0, seed=42`, warm-up pass discarded, 2 timed reps (1 rep for full-TDP `Qwen3.8-Flash-Next`), and each runtime's own `manager.py` environment flags (`STRIX_SPEC_TIMING=1` for MTP-on median `ms/pass`).
+
+**Power envelope note:** ASUS `GHelper` ran in Balanced mode and shifted between low-TDP (~1/3 clocks) and full-TDP across sessions. Every row below reports measurements taken under **full-TDP** unless explicitly marked; relative deltas between runtimes within the same power state are apples-to-apples.
+
+#### Prefill (`pp`) & Decode (`tg`) — Full-TDP 3-Way Comparison
+
+| Model | Mode / Context | Official `v0.10.0` | Live Citric (`f9e05d9`) | **New Citric** | vs `v0.10.0` | vs Live |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Gemma 4 26B A4B QAT** (`UD-Q4_K_XL`, 14.2 GB) | `pp 2K` (MTP off) | 1,334.5 t/s | 1,676.9 t/s | **1,601.3 t/s** | +20.0% | -4.5% |
+| | `pp 8K` (MTP off) | 1,126.4 t/s | 1,389.6 t/s | **1,370.6 t/s** | +21.7% | -1.4% |
+| | `tg 2K` (MTP off) | 53.07 t/s | 53.83 t/s | **52.62 t/s** | -0.8% | -2.2% |
+| | `tg 8K` (MTP off) | 47.80 t/s | 48.12 t/s | **47.24 t/s** | -1.2% | -1.8% |
+| | `pp 2K / 8K` (MTP on) | *n/a¹* | 1,752.2 / 1,320.0 t/s | **1,699.1 / 1,318.7 t/s** | — | -3.0% / -0.1% |
+| | `tg 2K` (MTP on, 95.9% acc) | *n/a¹* | 108.66 t/s (34.3 ms/p) | **103.94 t/s (36.0 ms/p)** | — | -4.3% (+5.0% ms/p) |
+| | `tg 8K` (MTP on, 70.5% acc) | *n/a¹* | 76.38 t/s (39.9 ms/p) | **76.34 t/s (39.8 ms/p)** | — | -0.1% (-0.4% ms/p) |
+| **Gemma 4 26B A4B** (`Q8_0`, 26.9 GB) | `pp 2K` (MTP off) | 1,453.5 t/s | 1,529.9 t/s | **1,532.2 t/s** | +5.4% | +0.1% |
+| | `pp 8K` (MTP off) | 1,255.9 t/s | 1,300.9 t/s | **1,321.0 t/s** | +5.2% | +1.5% |
+| | `tg 2K` (MTP off) | 37.14 t/s | 37.29 t/s | **37.58 t/s** | +1.2% | +0.8% |
+| | `tg 8K` (MTP off) | 33.98 t/s | 34.09 t/s | **34.05 t/s** | +0.2% | -0.1% |
+| | `pp 2K / 8K` (MTP on) | *n/a¹* | 1,635.0 / 1,285.5 t/s | **1,595.5 / 1,289.2 t/s** | — | -2.4% / +0.3% |
+| | `tg 2K` (MTP on, 62.3% acc) | *n/a¹* | 55.09 t/s (50.8 ms/p) | **56.16 t/s (50.0 ms/p)** | — | +1.9% (-1.7% ms/p) |
+| | `tg 8K` (MTP on, 62.0% acc) | *n/a¹* | 53.49 t/s (53.0 ms/p) | **53.67 t/s (52.8 ms/p)** | — | +0.3% (-0.4% ms/p) |
+| **MedGemma 2 26B A4B** (`UD-Q8_K_XL`, 27.6 GB) | `pp 2K` (MTP off) | 1,445.5 t/s | 1,472.5 t/s | **1,563.3 t/s** | +8.2% | +6.2% |
+| | `pp 8K` (MTP off) | 1,266.2 t/s | 1,319.5 t/s | **1,322.3 t/s** | +4.4% | +0.2% |
+| | `tg 2K` (MTP off) | 36.03 t/s | 36.39 t/s | **36.41 t/s** | +1.1% | +0.1% |
+| | `tg 8K` (MTP off) | 33.55 t/s | 33.35 t/s | **33.29 t/s** | -0.8% | -0.2% |
+| **NemoChonk Nano 95B A7B** (`UD-Q8_K_XL`, 58.0 GB) | `pp 2K` (MTP off) | *n/a²* | 942.1 t/s | **1,007.5 t/s** | — | **+6.9%** |
+| | `pp 8K` (MTP off) | *n/a²* | 889.5 t/s | **989.4 t/s** | — | **+11.2%** |
+| | `tg 2K` (MTP off) | *n/a²* | 33.95 t/s | **33.52 t/s** | — | -1.3% |
+| | `tg 8K` (MTP off) | *n/a²* | 32.94 t/s | **33.20 t/s** | — | +0.8% |
+| | `pp 2K / 8K` (MTP on) | *n/a²* | 942.1 / 866.2 t/s | **1,000.6 / 933.0 t/s** | — | **+6.2% / +7.7%** |
+| | `tg 2K` (MTP on, 52.7/53.2% acc) | *n/a²* | 38.35 t/s (66.6 ms/p) | **40.36 t/s (62.7 ms/p)** | — | **+5.2% (-5.9% ms/p)** |
+| | `tg 8K` (MTP on, 39.8/38.1% acc) | *n/a²* | 31.27 t/s (68.4 ms/p) | **32.87 t/s (62.8 ms/p)** | — | **+5.1% (-8.2% ms/p)** |
+| **Qwen4-35B-A3B** (`Q4_K_M`, 32.9 GB, `q8_0` KV) | `pp 2K` (MTP off) | 1,542.0 t/s | 1,585.9 t/s | **1,607.0 t/s** | +4.2% | +1.3% |
+| | `pp 8K` (MTP off) | 1,558.5 t/s | 1,578.7 t/s | **1,568.4 t/s** | +0.6% | -0.7% |
+| | `tg 2K` (MTP off) | 42.72 t/s | 44.25 t/s | **43.42 t/s** | +1.6% | -1.9% |
+| | `tg 8K` (MTP off) | 43.03 t/s | 43.37 t/s | **42.72 t/s** | -0.7% | -1.5% |
+| | `pp 2K / 8K` (MTP on) | 1,603.0 / 1,546.9 t/s | 1,589.0 / 1,541.2 t/s | **1,625.7 / 1,549.8 t/s** | +1.4% / +0.2% | +2.3% / +0.6% |
+| | `tg 2K` (MTP on, `n_max=1`, 79.2/81.0% acc) | 51.29 t/s (33.1 ms/p) | 52.03 t/s (33.1 ms/p) | **52.50 t/s (32.9 ms/p)** | +2.4% (-0.8% ms/p) | +0.9% (-0.8% ms/p) |
+| | `tg 8K` (MTP on, `n_max=1`, 75.9% acc) | 51.46 t/s (33.1 ms/p) | 51.29 t/s (33.0 ms/p) | **51.70 t/s (32.7 ms/p)** | +0.5% (-1.2% ms/p) | +0.8% (-0.9% ms/p) |
+| **Qwen3.8-Flash-Next** (`EXL3 4.05 bpw`, 104.3 GB) | `pp 2K` (MTP off) | 903.2 t/s | 894.6 t/s | **901.0 t/s** | -0.2% | +0.7% |
+| | `pp 8K` (MTP off) | 818.4 t/s | 844.4 t/s | **816.6 t/s** | -0.2% | -3.3% |
+| | `tg 2K` (MTP off) | 29.91 t/s | 29.86 t/s | **29.77 t/s** | -0.5% | -0.3% |
+| | `tg 8K` (MTP off) | 29.03 t/s | 29.52 t/s | **28.81 t/s** | -0.8% | -2.4% |
+| | `pp 2K / 8K` (MTP on) | 934.7 / 808.2 t/s | 912.5 / 833.9 t/s | *see³* | — | — |
+| | `tg 2K` (MTP on, 50.9/53.2% acc) | 39.91 t/s (60.8 ms/p) | 40.35 t/s (61.9 ms/p) | *see³* | — | — |
+| | `tg 8K` (MTP on, 69.7/71.4% acc) | 46.52 t/s (64.2 ms/p) | 49.59 t/s (61.6 ms/p) | *see³* | — | — |
+
+*¹ Official `v0.10.0` does not recognize the `gemma4-assistant` draft architecture.*
+*² Official `v0.10.0` cannot load Unsloth's NemoChonk Nano GGUF (`unknown pre-tokenizer type: 'tekken-num3'`).*
+*³ `Qwen3.8-Flash-Next` MTP-on full-TDP `New Citric` hit a transient reload error and throttled on retry; in the matched earlier low-TDP 3-way run all three completed cleanly (`pp 2K`: 306.9 / 305.5 / 306.6 t/s, `pp 8K`: 301.8 / 302.4 / 302.5 t/s, `tg 2K`: 15.11 / 15.39 / 15.45 t/s at 165.4 / 166.2 / 163.4 ms/p, `tg 8K`: 18.19 / 18.55 / 18.68 t/s at 168.9 / 169.1 / 166.8 ms/p — New Citric **-1.2% to -1.7% ms/pass**).*
+
+#### Opt-In Toggles Measured
+
+- **`STRIX_FA_WMMA_512=1` (default `0`):** Measured earlier at low TDP on Gemma 4 / MedGemma 2: **+8.1% to +9.9%** faster 8K prefill vs Live Citric (**+14.3% to +31.5%** vs `v0.10.0`) and **-4.9% to -5.9%** faster `Q8_0` MTP pass time (`112.3 → 105.6 ms` at 2K, `116.4 → 110.7 ms` at 8K). Fixing `mma_tile_sizes<512, ncols>` to accumulate `T_C_VKQ` in FP32 cut `gemma4_q4` 8K KLD 9× (`0.0990 → 0.0110`), though FP16 Q/K/V inputs in `fattn-mma-f16.cuh` still drifted on `gemma4_q8` (`2K KLD=0.0369`, `8K KLD=0.0728`). Default was therefore flipped to `0` for exact `v0.10.0` parity while keeping the FP32 accumulator fix for opt-in `STRIX_FA_WMMA_512=1`.
+- **`STRIX_EXPERT_DECODE_Q6K=1` (default `0`):** On Gemma 4 26B `Q8_0`, load time jumped from **17.6 s → 152.1 s** and decode regressed (`20.21 → 19.18 t/s` at 2K, `18.78 → 18.04 t/s` at 8K in the low-TDP session). Kept opt-in default `0`.
+
+#### Output Parity Verification (`New Citric` vs Official `v0.10.0`)
+
+Measured with chat-templated `POST /v1/chat/completions` (`temperature=0, seed=42, max_tokens=160`) and `POST /completion` with `n_probs=5` at 2K and 8K context (matched runtime env flags, shipped defaults):
+
+| Model | Baseline | Chat Exact | `2K` Exact / KLD / Top-1 | `8K` Exact / KLD / Top-1 | Notes |
+| --- | --- | :---: | :---: | :---: | --- |
+| **Gemma 4 26B A4B `Q8_0`** | `v0.10.0` | **Yes** (547/547) | **Yes / 0.0 / 100%** | **Yes / 0.0 / 100%** | Also `chat_exact=True, KLD=0.0` with default `STRIX_OUTPUT_DECODE_Q6K=1` |
+| **MedGemma 2 26B A4B `UD-Q8_K_XL`** | `v0.10.0` | **Yes** (567/567) | **Yes / 0.0 / 100%** | **Yes / 0.0 / 100%** | Exact parity at chat, 2K, and 8K |
+| **Gemma 4 26B A4B QAT `UD-Q4_K_XL`** | `v0.10.0` | **Yes** (564/564) | No / 0.012 / 6.2% | No / 0.048 / 3.1% | **Exact `KLD=0.0` vs Live Citric (`f9e05d9`)** at chat, 2K, and 8K; delta vs `v0.10.0` is `f9e05d9`'s pre-existing `mmb.cu` Q4_0/Q8_0/GeGLU prefill path |
+| **Qwen4-35B-A3B `Q4_K_M`** | `v0.10.0` | **Yes** (597/597) | **Yes / 0.0 / 100%** | **Yes / 0.0 / 100%** | Exact parity at chat, 2K, and 8K |
+| **Qwen3.8-Flash-Next `EXL3 4.05 bpw`** | `v0.10.0` | **Yes** (670/670) | **Yes / 0.0 / 100%** | **Yes / 0.0 / 100%** | Exact parity at chat, 2K, and 8K |
+| **NemoChonk Nano 95B A7B `UD-Q8_K_XL`** | Live (`f9e05d9`) | No (205/627) | No / 0.0070 / 9.4% | No / 0.0015 / 68.8% | Fluent equivalent outputs; `NEMO_GDP_WY=0` reduces KLD to `0.0045` (2K) / `0.0011` (8K) |
+
 ### Earlier headlines, UD-IQ4_XS
 
 Measured 2026-10-08 on 0.5.1 with the same protocol (tmp/rel051/headline_051.sh, log tmp/rel051/headline_051.log), now

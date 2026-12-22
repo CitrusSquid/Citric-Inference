@@ -241,7 +241,13 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     }
     cb(hidden, "result_norm", -1);
     res->t_embd = hidden;
-    res->t_logits = build_lora_mm(model.output, hidden);
+    ggml_tensor * out_w = model.output;
+    if (draft && n_tokens <= llama_decode_twin_max_tokens()) {
+        if (ggml_tensor * dtwin = llama_draft_output_twin(model.output)) {
+            out_w = dtwin;
+        }
+    }
+    res->t_logits = build_lora_mm(out_w, hidden);
     cb(res->t_logits, "result_output", -1);
     ggml_build_forward_expand(gf, res->t_logits);
 }
@@ -435,17 +441,118 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     ggml_tensor * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
 
     // no positions anywhere: NoPE attention over the cells the indexer selects
-    ggml_tensor * mask = build_indexer_mask(inp, x, il, store_only);
+    ggml_tensor * top_k = nullptr;
+    ggml_tensor * mask = build_indexer_mask(inp, x, il, store_only, &top_k);
     if (store_only) {
         build_mtp_store_kv(inp->get_attn(), k, v, il);
         return nullptr;
     }
 
+    const float kq_scale = 1.0f/sqrtf(float(n_embd_head_k));
+    const auto * attn = inp->get_attn();
+    const auto * mctx_attn = attn->mctx;
+    static const bool sparse_dec = !getenv("NEMO_SPARSE_DECODE") || atoi(getenv("NEMO_SPARSE_DECODE")) != 0;
+    static const bool sparse_pre = !getenv("NEMO_SPARSE_PREFILL") || atoi(getenv("NEMO_SPARSE_PREFILL")) != 0;
+
+    if (top_k && cparams.flash_attn && cparams.offload_kqv &&
+            (mctx_attn->type_k() == GGML_TYPE_F16 || mctx_attn->type_k() == GGML_TYPE_Q8_0) &&
+            mctx_attn->type_v() == mctx_attn->type_k() &&
+            n_embd_head_k == 256 && n_embd_head_v == 256) {
+        ggml_tensor * k_cache = mctx_attn->get_k(ctx0, il);
+        ggml_tensor * v_cache = mctx_attn->get_v(ctx0, il);
+        const int64_t n_stream_kv = k_cache->ne[3];
+        const int64_t n_kv = k_cache->ne[2];
+        const int64_t width = top_k->ne[0];
+        const int64_t n_sel = (width + 255) & ~255;
+
+        // Decode / MTP verify: read selected cells straight from the cache via ggml_flash_attn_ext_gather
+        if (sparse_dec && n_stream_kv == 1 && n_tokens <= 32 && 2 * n_sel <= n_kv && n_kv - n_tokens >= width &&
+                v_cache->nb[1] <= v_cache->nb[2]) {
+            ggml_build_forward_expand(gf, q);
+            ggml_build_forward_expand(gf, v);
+            ggml_build_forward_expand(gf, k);
+            ggml_build_forward_expand(gf, mctx_attn->cpy_k(ctx0, k, attn->get_k_idxs(), il));
+            ggml_build_forward_expand(gf, mctx_attn->cpy_v(ctx0, v, attn->get_v_idxs(), il));
+
+            ggml_tensor * idx = ggml_is_contiguous(top_k) ? top_k : ggml_cont(ctx0, top_k);
+            idx = ggml_view_2d(ctx0, idx, width, n_tokens, idx->nb[1], 0);
+            ggml_tensor * shifted = ggml_pad(ctx0, ggml_scale_bias(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), 1.0f, 1.0f),
+                    (int) (n_sel - width), 0, 0, 0);
+            ggml_tensor * valid = ggml_step(ctx0, shifted);
+            ggml_tensor * rows  = ggml_cast(ctx0, ggml_relu(ctx0, ggml_scale_bias(ctx0, shifted, 1.0f, -1.0f)), GGML_TYPE_I32);
+            rows = ggml_reshape_1d(ctx0, rows, n_sel * n_tokens);
+            ggml_tensor * gmask = ggml_cast(ctx0, ggml_log(ctx0, valid), GGML_TYPE_F16);
+            gmask = ggml_cont(ctx0, ggml_reshape_4d(ctx0, gmask, n_sel, 1, 1, n_tokens));
+
+            ggml_tensor * q4 = ggml_permute(ctx0, ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], 1, n_tokens,
+                    q->nb[1], q->nb[2], q->nb[2], 0), 0, 2, 1, 3);
+            ggml_tensor * cur = ggml_flash_attn_ext_gather(ctx0, q4, k_cache, v_cache, gmask, rows, kq_scale);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+            cb(cur, "kqv_out", il);
+            return build_lora_mm(l.wo, cur);
+        }
+
+        // Prefill: packed sparse MQA via qsa3_attn<16>
+        if (sparse_pre && sched && n_stream_kv == 1 && n_tokens >= 128 && n_kv % 4 == 0 &&
+                width <= 2560 && n_head == 16 && hparams.n_head_kv(il) == 1 &&
+                q->type == GGML_TYPE_F32 && q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 &&
+                k_cache->nb[0] == ggml_type_size(k_cache->type) && v_cache->nb[0] == ggml_type_size(v_cache->type)) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            using has_qsa_fn = bool (*)(ggml_backend_dev_t);
+            const auto has_qsa = dev ? (has_qsa_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                    "ggml_backend_cuda_device_has_qsa") : nullptr;
+            ggml_backend_t qsa_backend = nullptr;
+            if (has_qsa && has_qsa(dev)) {
+                for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                    ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+                    if (ggml_backend_get_device(b) == dev) { qsa_backend = b; break; }
+                }
+            }
+            if (qsa_backend) {
+                ggml_build_forward_expand(gf, q);
+                ggml_build_forward_expand(gf, v);
+                ggml_build_forward_expand(gf, k);
+                ggml_build_forward_expand(gf, mctx_attn->cpy_k(ctx0, k, attn->get_k_idxs(), il));
+                ggml_build_forward_expand(gf, mctx_attn->cpy_v(ctx0, v, attn->get_v_idxs(), il));
+
+                ggml_tensor * packed_k = ggml_qsa_pack(ctx0, k_cache, false);
+                ggml_tensor * packed_v = ggml_qsa_pack(ctx0, v_cache, true);
+                ggml_build_forward_expand(gf, packed_k);
+                ggml_build_forward_expand(gf, packed_v);
+
+                ggml_tensor * q_view = ggml_permute(ctx0, q, 0, 2, 1, 3);
+                ggml_tensor * k_view = ggml_permute(ctx0, k_cache, 0, 2, 1, 3);
+                ggml_tensor * v_view = ggml_permute(ctx0, v_cache, 0, 2, 1, 3);
+                if (v_cache->nb[1] > v_cache->nb[2]) { v_view = ggml_transpose(ctx0, v_view); }
+                ggml_tensor * causal_m = attn->get_kq_mask();
+                causal_m = causal_m->type == GGML_TYPE_F16 ? causal_m : ggml_cast(ctx0, causal_m, GGML_TYPE_F16);
+                causal_m = ggml_is_contiguous(causal_m) ? causal_m : ggml_cont(ctx0, causal_m);
+                ggml_tensor * indices = ggml_is_contiguous(top_k) ? top_k : ggml_cont(ctx0, top_k);
+
+                ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q_view, k_view, v_view, causal_m, kq_scale, 0.0f, 0.0f);
+                cur->src[5] = indices;
+                cur->src[6] = packed_k;
+                cur->src[7] = packed_v;
+                ggml_backend_sched_set_tensor_backend(sched, cur, qsa_backend);
+                ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(width));
+                ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+                cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+                cb(cur, "kqv_out", il);
+                return build_lora_mm(l.wo, cur);
+            }
+        }
+    }
+
+    if (top_k && !mask) {
+        mask = build_top_k_mask(attn->get_kq_mask(), top_k, "indexer_kq_mask", il);
+    }
+
     return build_attn(inp->get_attn(), l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr,
-            1.0f/sqrtf(float(n_embd_head_k)), il, mask);
+            kq_scale, il, mask);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only) {
+ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only, ggml_tensor ** out_top_k) {
     const auto & l = model.layers[il];
     const auto * mctx_idx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
@@ -483,6 +590,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
 
     ggml_tensor * top_k = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(top_k, "indexer_top_k", il);
+
+    if (out_top_k) {
+        *out_top_k = top_k;
+        return nullptr;
+    }
 
     return build_top_k_mask(mask, top_k, "indexer_kq_mask", il);
 }
@@ -540,6 +652,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, 0, r);
+    // N1: pass active value columns (64 of padded 128) so GDP kernels skip zero columns
+    {
+        ggml_tensor * gdn_node = out->op == GGML_OP_GATED_DELTA_NET ? out : out->src[0];
+        if (gdn_node && gdn_node->op == GGML_OP_GATED_DELTA_NET) {
+            gdn_node->op_params[6] = (int32_t) v;
+        }
+    }
 
     // the output of each token's last step, without the padding
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);

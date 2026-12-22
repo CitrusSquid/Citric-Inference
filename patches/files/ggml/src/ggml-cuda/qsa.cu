@@ -191,7 +191,7 @@ static __device__ __forceinline__ void qsa3_attn(
         const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
         const uint16_t * __restrict__ mask, const uint32_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
         const int * __restrict__ ucount, float * __restrict__ out, const qsa3_layout s) {
-    static_assert(heads == 8 || heads == 12, "unsupported QSA head ratio");
+    static_assert(heads == 8 || heads == 12 || heads == 16, "unsupported QSA head ratio");
     constexpr int rows = QSA3_G * heads;
     constexpr int tiles = rows / 16;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15, hi = lane >> 4;
@@ -369,7 +369,10 @@ static __device__ __forceinline__ void qsa3_attn(
         float al[tiles];
 #pragma unroll
         for (int i = 0; i < tiles; ++i) { al[i] = alpha_s[16*i + r]; }
-        if (__ballot(al[0] != 1.f || al[1] != 1.f || (tiles == 3 && al[tiles-1] != 1.f))) {
+        bool any_scale = false;
+#pragma unroll
+        for (int i = 0; i < tiles; ++i) { any_scale = any_scale || (al[i] != 1.f); }
+        if (__ballot(any_scale)) {
 #pragma unroll
             for (int i = 0; i < tiles; ++i)
 #pragma unroll
@@ -427,6 +430,13 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel_8(
     qsa3_attn<8>(q, pk, pv, mask, ublk, umask, ucount, out, s);
 }
 
+__global__ __launch_bounds__(256) void qsa3_attn_kernel_16(
+        const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
+        const uint16_t * __restrict__ mask, const uint32_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
+        const int * __restrict__ ucount, float * __restrict__ out, const qsa3_layout s) {
+    qsa3_attn<16>(q, pk, pv, mask, ublk, umask, ucount, out, s);
+}
+
 static bool enabled(const char * name) { const char * value = getenv(name); return value && atoi(value) != 0; }
 
 // strixllama: the kernel reads K and V only through their packed f16 copies (src 6 and 7), so the cache itself may
@@ -438,7 +448,9 @@ static bool qsa3_kv_type_ok(const ggml_tensor * t) {
 bool ggml_cuda_flash_attn_ext_qsa_supported(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * ids = dst->src[5];
     const auto * packed = dst->src[6], * pv = dst->src[7];
-    if (!enabled("LLAMA_QSA_FA_V3") || !q || !k || !v || !ids || dst->src[4] || !packed || !pv ||
+    const bool nemo_sparse = (!getenv("NEMO_SPARSE_PREFILL") || atoi(getenv("NEMO_SPARSE_PREFILL")) != 0) &&
+        q && k && q->ne[2] == 16 * k->ne[2];
+    if ((!enabled("LLAMA_QSA_FA_V3") && !nemo_sparse) || !q || !k || !v || !ids || dst->src[4] || !packed || !pv ||
         !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) { return false; }
     if (q->ne[1] < 128 && !enabled("QSA3_FORCE")) { return false; }
     // strixllama: the union list numbers blocks of 4 cells in 32 bits since 0.2.8. In 16 bits it stopped at 262140
@@ -449,7 +461,7 @@ bool ggml_cuda_flash_attn_ext_qsa_supported(ggml_backend_cuda_context & ctx, con
     if (bias != 0 || softcap != 0 || q->type != GGML_TYPE_F32 || !qsa3_kv_type_ok(k) || !qsa3_kv_type_ok(v) ||
         dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
         q->ne[1] < 1 || q->ne[1] > INT_MAX || k->ne[1] < 1 || k->ne[1] > INT_MAX - 3 || k->ne[1] % 4 ||
-        k->ne[2] < 1 || (q->ne[2] != 12*k->ne[2] && q->ne[2] != 8*k->ne[2]) || v->ne[2] != k->ne[2] || v->ne[1] != k->ne[1] ||
+        k->ne[2] < 1 || (q->ne[2] != 12*k->ne[2] && q->ne[2] != 8*k->ne[2] && q->ne[2] != 16*k->ne[2]) || v->ne[2] != k->ne[2] || v->ne[1] != k->ne[1] ||
         q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->nb[0] != 4 ||
         ids->nb[0] != 4 || ids->ne[1] < q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[0] > 2560 ||
         ids->nb[1] % 4 || uintptr_t(ids->data) % 4 || q->nb[1] % 16 || q->nb[2] % 16 || uintptr_t(q->data) % 16 ||
@@ -489,7 +501,7 @@ void ggml_cuda_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int heads = (int) (q->ne[2] / k->ne[2]);
     qsa3_layout layout{q->nb[1], q->nb[2], dst->nb[1], dst->nb[2], m ? m->nb[1] : 0, nk, n_q, heads, cap, scale};
     const ggml_cuda_kernel_launch_params launch(dim3(ngroups, k->ne[2]), dim3(256), 0, ctx.stream());
-    const auto kernel = heads == 12 ? qsa3_attn_kernel : qsa3_attn_kernel_8;
+    const auto kernel = heads == 16 ? qsa3_attn_kernel_16 : (heads == 12 ? qsa3_attn_kernel : qsa3_attn_kernel_8);
     ggml_cuda_kernel_launch(kernel, launch, (const float *) q->data, (const uint16_t *) pk->data, (const uint16_t *) pv->data,
                             m ? (const uint16_t *) m->data : nullptr, (const uint32_t *) ublk.get(), (const uint16_t *) umask.get(),
                             (const int *) ucount.get(), (float *) dst->data, layout);

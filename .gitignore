@@ -1,6 +1,7 @@
 # upstream source and the runtime bootstrap/bootstrap.py builds from it
 src/
 bin/
+build/
 
 # the ROCm SDK and build tools, assembled locally (see README)
 toolchain/

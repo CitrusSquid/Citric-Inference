@@ -2017,7 +2017,8 @@ def runtime_environment(cfg, model=None):
         if model['architecture'] == 'muse-glimmer' and os.environ.get('GLIM_BLAS') == '0': env['GLIM_BLAS'] = '0'
         if model['architecture'] == 'nemochonk':
             env.update(
-                LLAMA_MMB='1', LLAMA_MMB_BF16W='1', LLAMA_MMB_MIN_T='512',
+                LLAMA_MMB='1', LLAMA_MMB_BF16W='1', LLAMA_MMB_MIN_T='256',
+                LLAMA_MMB_CACHE='4', LLAMA_MMB_TALL='2', LLAMA_MMB_F32SPLIT='2',
                 STRIX_BF16_DECODE_Q6K='1', STRIX_OUTPUT_DECODE_Q6K='1', LLAMA_TRUNK_DECODE_Q6K='1',
             )
             if cfg.get('mtp'): env['STRIX_DRAFT_OUTPUT_IQ4XS'] = '1'

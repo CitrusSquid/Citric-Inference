@@ -91,7 +91,8 @@ static __device__ __forceinline__ void gdn_wy_store_state(const gdn_wy_f8 S[8], 
 #endif // defined(RDNA3)
 
 // grid [value heads], block 256 (8 waves x 16 value columns); one sequence (n_seqs == 1)
-template <bool keep_rs>
+// When ACTIVE64 is true (NemoChonk GDP v=64 padded to d=128), only waves 0..3 hold active state columns.
+template <bool keep_rs, bool ACTIVE64 = false>
 __launch_bounds__(256)
 static __global__ void gated_delta_net_wy_cuda(
         const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
@@ -122,7 +123,9 @@ static __global__ void gated_delta_net_wy_cuda(
     float * out   = dst + (int64_t) vh * 128;   // token t at t * 128 * H
 
     gdn_wy_f8 S[8];
-    gdn_wy_load_state(S, s_in, col, hi);
+    if (!ACTIVE64 || wave < 4) {
+        gdn_wy_load_state(S, s_in, col, hi);
+    }
 
     // the chunks cover the tokens before the last K - 1, which (keep_rs) then run one at a time for their snapshots
     const int n_chunked = keep_rs ? max(0, n_tokens - (K - 1)) : n_tokens;
@@ -233,39 +236,43 @@ static __global__ void gated_delta_net_wy_cuda(
         }
         // K' = (k beta e^G) S and O_inter = Q S on this wave's slice (S as B from registers)
         gdn_wy_f8 Ks = {0, 0, 0, 0, 0, 0, 0, 0}, Oi = {0, 0, 0, 0, 0, 0, 0, 0};
+        gdn_wy_f8 Dm = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (!ACTIVE64 || wave < 4) {
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            const gdn_wy_h16 sb = gdn_wy_c_to_b(S[t], hi);
-            Ks = GDN_WY_WMMA(*(const gdn_wy_h16 *) &kb_s[l16][16 * t], sb, Ks);
-            Oi = GDN_WY_WMMA(*(const gdn_wy_h16 *) &q_s[l16][16 * t], sb, Oi);
-        }
-        gdn_wy_f8 Dm;
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            Dm[r] = vb_s[2 * r + hi][dv0 + l16] - Ks[r];
-        }
-        GDN_WY_BARRIER();   // T, P ready
-        gdn_wy_f8 Vn = {0, 0, 0, 0, 0, 0, 0, 0};
-        Vn = GDN_WY_WMMA(*(const gdn_wy_h16 *) &t_s[l16][0], gdn_wy_c_to_b(Dm, hi), Vn);
-        const gdn_wy_h16 vb = gdn_wy_c_to_b(Vn, hi);
-        gdn_wy_f8 O = {0, 0, 0, 0, 0, 0, 0, 0};
-        O = GDN_WY_WMMA(*(const gdn_wy_h16 *) &p_s[l16][0], vb, O);
-        const int nn = min(16, n_chunked - t0);
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int i = 2 * r + hi;
-            if (i < nn) {
-                out[(int64_t) (t0 + i) * 128 * H + col] = O[r] + expf(g_s[i]) * Oi[r];
+            for (int t = 0; t < 8; ++t) {
+                const gdn_wy_h16 sb = gdn_wy_c_to_b(S[t], hi);
+                Ks = GDN_WY_WMMA(*(const gdn_wy_h16 *) &kb_s[l16][16 * t], sb, Ks);
+                Oi = GDN_WY_WMMA(*(const gdn_wy_h16 *) &q_s[l16][16 * t], sb, Oi);
             }
-        }
-        const float eGL = expf(g_s[15]);
-#pragma unroll
-        for (int t = 0; t < 8; ++t) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                S[t][r] *= eGL;
+                Dm[r] = vb_s[2 * r + hi][dv0 + l16] - Ks[r];
             }
-            S[t] = GDN_WY_WMMA(*(const gdn_wy_h16 *) &kdT[16 * t + l16][0], vb, S[t]);
+        }
+        GDN_WY_BARRIER();   // T, P ready
+        const int nn = min(16, n_chunked - t0);
+        if (!ACTIVE64 || wave < 4) {
+            gdn_wy_f8 Vn = {0, 0, 0, 0, 0, 0, 0, 0};
+            Vn = GDN_WY_WMMA(*(const gdn_wy_h16 *) &t_s[l16][0], gdn_wy_c_to_b(Dm, hi), Vn);
+            const gdn_wy_h16 vb = gdn_wy_c_to_b(Vn, hi);
+            gdn_wy_f8 O = {0, 0, 0, 0, 0, 0, 0, 0};
+            O = GDN_WY_WMMA(*(const gdn_wy_h16 *) &p_s[l16][0], vb, O);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int i = 2 * r + hi;
+                if (i < nn) {
+                    out[(int64_t) (t0 + i) * 128 * H + col] = O[r] + expf(g_s[i]) * Oi[r];
+                }
+            }
+            const float eGL = expf(g_s[15]);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    S[t][r] *= eGL;
+                }
+                S[t] = GDN_WY_WMMA(*(const gdn_wy_h16 *) &kdT[16 * t + l16][0], vb, S[t]);
+            }
         }
         GDN_WY_BARRIER();   // the chunk's inputs consumed
     }
@@ -312,7 +319,16 @@ static __global__ void gated_delta_net_wy_cuda(
             gdn_wy_store_state(S, s_out + (int64_t) (n_tokens - 1 - t) * state_slot_stride, col, hi);
         }
     } else {
-        gdn_wy_store_state(S, s_out, col, hi);
+        if (!ACTIVE64 || wave < 4) {
+            gdn_wy_store_state(S, s_out, col, hi);
+        } else {
+            const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                *(float4 *) (s_out + (size_t) col * 128 + 16 * t + 8 * hi)     = z;
+                *(float4 *) (s_out + (size_t) col * 128 + 16 * t + 8 * hi + 4) = z;
+            }
+        }
     }
 #else
     GGML_UNUSED_VARS(q, k, v, g, beta, curr_state, dst, state, H, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2, neqk1, scale,

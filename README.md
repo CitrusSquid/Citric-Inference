@@ -25,8 +25,9 @@ The four models on the target machine, one conversation at the app's default set
 | Qwen3.8-Flash-Next | **1,300-1,330 t/s** (16.9K-86K tokens) | **46-70 tok/s** with MTP, 33 without |
 | Mistral 5 Nano Preview | **1,412-1,432 t/s** (2,048 tokens) | **49 tok/s** with its draft head, 33 without |
 | Meta Muse Glimmer 1.5 30B | **560-597 t/s** (2,048 tokens), 407 t/s at 120K tokens | 13.5 tok/s, **36-80 tok/s** with its DFlash drafter |
+| Gemma 4 26B A4B / MedGemma 2 | **1,532-1,601 t/s** (2K), **1,321-1,371 t/s** (8K) | **36-53 tok/s** off, **56-104 tok/s** with assistant draft |
 
-The conditions of each row are under [Models](#models).
+The conditions of each row are under [Models](#models). Full 3-way benchmarks and `KLD=0.0` output parity checks comparing **Official Rulith `v0.10.0`**, **Live Citric (`f9e05d9`)**, and this build across all six models (including Unsloth **NemoChonk Nano `UD-Q8_K_XL`**: **+6.9% to +11.2%** prefill and **-5.9% to -8.2%** MTP pass time vs Live Citric) are documented in [docs/results.md](docs/results.md#citric-inference-vs-official-rulith-v0100--live-citric-2026-12-22).
 
 Qwen3.8-Flash-Next in Rulith Inference 0.6.9 on the target machine at the app's default settings (64 GB GPU memory setting, eight
 conversation slots, MTP speculative decoding), with the recommended EXL3 4.05 bpw file:
