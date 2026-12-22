@@ -5,15 +5,13 @@ Run Qwen4-35B-A3B, Qwen3.8-Flash-Next, Mistral 5 Nano and Muse Glimmer 1.5 on on
 > **Fork notice:** Citric Inference is a community fork of [Rulith Inference](https://github.com/rulith-dev/rulith-inference)
 > by [Rulith](https://rulith.ai) (Victor Shaw), originally forked from `v0.9.0` with upstream changes through `v0.10.0`
 > merged. **Rulith Brain has been removed** so this fork focuses purely on local inference, and it includes fixes for
-> missing-path error handling in the model manager.
+> missing-path error handling in the model manager. It also includes several optimisations for Nemochonk nano, Gemma 4 26B (including MedGemma), and Qwen 4 35B.
 
 Citric Inference is a desktop app and a local server for **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** (125B parameters, 6B
 active per token), **Mistral 5 Nano Preview** (95B parameters, 7B active per token) and **Meta Muse Glimmer 1.5 30B**
 on the **Ryzen AI Max+ 395** (Radeon 8060S, gfx1151, 128 GB unified memory). One installer carries everything; the
 app downloads the model itself and serves it to its own chat window and to any OpenAI- or Anthropic-compatible
 client, coding agents included. Underneath is llama.cpp with 217 files changed for this GPU and these models.
-
-*[中文说明](README.zh.md)* · *fork of [Rulith Inference](https://github.com/rulith-dev/rulith-inference) (formerly Strix Llama)*
 
 ## Speed
 
