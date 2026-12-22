@@ -108,8 +108,10 @@ started program for each run:
 | | `tg 2K` (MTP off) | *n/a²* | 33.95 t/s | **33.52 t/s** | — | -1.3% |
 | | `tg 8K` (MTP off) | *n/a²* | 32.94 t/s | **33.20 t/s** | — | +0.8% |
 | | `pp 2K / 8K` (MTP on) | *n/a²* | 942.1 / 866.2 t/s | **1,000.6 / 933.0 t/s** | — | **+6.2% / +7.7%** |
-| | `tg 2K` (MTP on, 52.7/53.2% acc) | *n/a²* | 38.35 t/s (66.6 ms/p) | **40.36 t/s (62.7 ms/p)** | — | **+5.2% (-5.9% ms/p)** |
-| | `tg 8K` (MTP on, 39.8/38.1% acc) | *n/a²* | 31.27 t/s (68.4 ms/p) | **32.87 t/s (62.8 ms/p)** | — | **+5.1% (-8.2% ms/p)** |
+| | `tg 2K` (MTP on, 52.7/53.2% acc, `n_max=3` pre-fix) | *n/a²* | 38.35 t/s (66.6 ms/p) | **40.36 t/s (62.7 ms/p)** | — | **+5.2% (-5.9% ms/p)** |
+| | `tg 8K` (MTP on, 39.8/38.1% acc, `n_max=3` pre-fix) | *n/a²* | 31.27 t/s (68.4 ms/p) | **32.87 t/s (62.8 ms/p)** | — | **+5.1% (-8.2% ms/p)** |
+| | `tg 2K` (MTP on, `n_max=2`, 74.9% acc, post-fix⁴) | *n/a²* | *49.91 t/s (48.8 ms/p)⁵* | **52.36 t/s (46.3 ms/p)** | — | **+4.9% (-5.1% ms/p)** |
+| | `tg 8K` (MTP on, `n_max=2`, 51.8% acc, post-fix⁴) | *n/a²* | *40.37 t/s (48.5 ms/p)⁵* | **41.96 t/s (46.9 ms/p)** | — | **+3.9% (-3.3% ms/p)** |
 | **Qwen4-35B-A3B** (`Q4_K_M`, 32.9 GB, `q8_0` KV) | `pp 2K` (MTP off) | 1,542.0 t/s | 1,585.9 t/s | **1,607.0 t/s** | +4.2% | +1.3% |
 | | `pp 8K` (MTP off) | 1,558.5 t/s | 1,578.7 t/s | **1,568.4 t/s** | +0.6% | -0.7% |
 | | `tg 2K` (MTP off) | 42.72 t/s | 44.25 t/s | **43.42 t/s** | +1.6% | -1.9% |
@@ -128,10 +130,17 @@ started program for each run:
 *¹ Official `v0.10.0` does not recognize the `gemma4-assistant` draft architecture.*
 *² Official `v0.10.0` cannot load Unsloth's NemoChonk Nano GGUF (`unknown pre-tokenizer type: 'tekken-num3'`).*
 *³ `Qwen3.8-Flash-Next` MTP-on full-TDP `New Citric` hit a transient reload error and throttled on retry; in the matched earlier low-TDP 3-way run all three completed cleanly (`pp 2K`: 306.9 / 305.5 / 306.6 t/s, `pp 8K`: 301.8 / 302.4 / 302.5 t/s, `tg 2K`: 15.11 / 15.39 / 15.45 t/s at 165.4 / 166.2 / 163.4 ms/p, `tg 8K`: 18.19 / 18.55 / 18.68 t/s at 168.9 / 169.1 / 166.8 ms/p — New Citric **-1.2% to -1.7% ms/pass**).*
+*⁴ Post-fix `New Citric` runs with `STRIX_DRAFT_TRUNK_Q6K=0` default (external draft stays on native `Q8_0` trunk) and `STRIX_DRAFT_OUTPUT_IQ4XS=1` unshadowed (`1` `IQ4_XS` tensor / `0.40 GiB` instead of `12` `Q6_K` tensors / `0.67 GiB`), `draft_max=2` matching `manager.py`.*
+*⁵ Comparison column shows `STRIX_DRAFT_OUTPUT_IQ4XS=0` (`Q6_K` draft output head only) on the same post-fix build and full-TDP session (`raw_2k` / `raw_8k`).*
 
 #### Opt-In Toggles Measured
 
-- **`STRIX_FA_WMMA_512=1` (default `0`):** Measured earlier at low TDP on Gemma 4 / MedGemma 2: **+8.1% to +9.9%** faster 8K prefill vs Live Citric (**+14.3% to +31.5%** vs `v0.10.0`) and **-4.9% to -5.9%** faster `Q8_0` MTP pass time (`112.3 → 105.6 ms` at 2K, `116.4 → 110.7 ms` at 8K). Fixing `mma_tile_sizes<512, ncols>` to accumulate `T_C_VKQ` in FP32 cut `gemma4_q4` 8K KLD 9× (`0.0990 → 0.0110`), though FP16 Q/K/V inputs in `fattn-mma-f16.cuh` still drifted on `gemma4_q8` (`2K KLD=0.0369`, `8K KLD=0.0728`). Default was therefore flipped to `0` for exact `v0.10.0` parity while keeping the FP32 accumulator fix for opt-in `STRIX_FA_WMMA_512=1`.
+- **Decode twin disk cache (`llama-model.cpp` `build_decode_twins()`, `STRIX_DECODE_TWIN_CACHE=0` to disable):** Caches quantized decode twins in a single flat binary file (`%LOCALAPPDATA%\CitricInference\decode-twins\twins-<hash>.bin`, override with `STRIX_DECODE_TWIN_CACHE_DIR`), validating magic/version/key hash plus every tensor's name, type, dimensions, and byte size, writing atomically via `.tmp` + rename, and raising cold-quantization threads from `16` to `32`.
+  - **NemoChonk cold vs warm load:** `cache=miss` **`97.37 s`** (`34.4 s` target `3.17 GiB` + `23.0 s` draft `IQ4_XS` `0.40 GiB` = `57.4 s` twins) → `cache=hit` **`46.76 s`** (`5.3 s` + `1.0 s` = **`6.3 s`**, **9.1× faster twin build, 2.08× faster total load, -51.1 s saved**), `greedy_exact=True`.
+- **Draft decode twins fix (`llama-model.cpp` `build_decode_twins()`):** External drafts (`is_draft`, e.g. NemoChonk's 1-layer `Q8_0` MTP head) no longer receive `Q6_K` trunk decode twins by default (opt back in with `STRIX_DRAFT_TRUNK_Q6K=1`), and `Q6_K` no longer shadows `STRIX_DRAFT_OUTPUT_IQ4XS=1` on the draft's `output.weight` (`12` tensors / `0.67 GiB` → `1` `IQ4_XS` tensor / `0.40 GiB`).
+  - **Full-TDP NemoChonk (`draft_max=2`, `IQ4_XS` vs `Q6_K` draft output head, single prompt each):** `chat_code` `37.54 → 40.94 t/s` (+9.1%, draft `8.7 → 6.8 ms`), `chat_prose` `42.58 → 44.53 t/s` (+4.6%, `8.9 → 6.5 ms`), `chat_2k` `41.54 → 43.95 t/s` (+5.8%, `8.8 → 7.0 ms`), `chat_8k` `39.16 → 41.91 t/s` (+7.0%, `9.6 → 7.2 ms`), `raw_2k` `49.91 → 52.36 t/s` (+4.9%, `9.2 → 7.0 ms`, **74.9% acc**), `raw_8k` `40.37 → 41.96 t/s` (+3.9%, `9.2 → 7.5 ms`, **51.8% acc**).
+  - **Silent/low-TDP matched `draft_max=2` (`Live` vs `New` Citric, 2 reps):** `pp 2K` `327.8 → 351.8 t/s` (+7.3%), `pp 8K` `325.0 → 350.4 t/s` (+7.8%), `tg 2K` `13.86 → 14.35 t/s` (+3.5%, **`146.5 → 134.3 ms/pass`, -8.4%**, acc `52.4% / 46.9%`), `tg 8K` `12.97 → 14.62 t/s` (+12.7%, **`150.1 → 135.7 ms/pass`, -9.6%**, acc `47.9% / 49.5%`).
+- **`STRIX_FA_WMMA_512=1` (default `0`):** Measured earlier at low TDP on Gemma 4 / MedGemma 2: **+8.1% to +9.9%** faster 8K prefill vs Live Citric (**+14.3% to +31.5%** vs `v0.10.0`) and **-4.9% to -5.9%** faster `Q8_0` MTP pass time (`112.3 → 105.6 ms` at 2K, `116.4 → 110.7 ms` at 8K). Fixing `mma_tile_sizes<512, ncols>` to accumulate `T_C_VKQ` in FP32 cut `gemma4_q4` 8K KLD 9× (`0.0990 → 0.0110`), and `tile_Q` now scales in FP32 before rounding once (`__floats2half2_rn(tmp.x * scale, tmp.y * scale)`, **`4,004/4,004`** `FLASH_ATTN_EXT` pass). Default remains `0` for exact `v0.10.0` parity (Gemma 4 uses `f_attention_scale=1.0`, so FP16 `Q`/`P` rounding still differs slightly from FP32 `TILE`).
 - **`STRIX_EXPERT_DECODE_Q6K=1` (default `0`):** On Gemma 4 26B `Q8_0`, load time jumped from **17.6 s → 152.1 s** and decode regressed (`20.21 → 19.18 t/s` at 2K, `18.78 → 18.04 t/s` at 8K in the low-TDP session). Kept opt-in default `0`.
 
 #### Output Parity Verification (`New Citric` vs Official `v0.10.0`)
