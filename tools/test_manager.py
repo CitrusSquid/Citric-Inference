@@ -762,7 +762,7 @@ class ManagerTests(unittest.TestCase):
                     self.assertEqual(m.host_expert_layers(self.model,{}),[2,3])                       # 650 left: two
         with patch.object(m,'host_expert_layers',return_value=[46,47]):
             args=m.argv(self.model,m.validate_profile({'mtp':False},self.model))
-            self.assertEqual(args[args.index('-ot')+1],r'blk\.(46|47)\.ffn_(gate|up|down)_exps\.weight=ROCm_Host')
+            self.assertEqual(args[args.index('-ot')+1],r'blk\.(46|47)\.ffn_(gate_up|gate|up|down)_exps\.weight=ROCm_Host')
             # experts in system memory no longer cap the drafts (0.5.3 drafted one; the pauses were the carve overfilled)
             args=m.argv(self.model,m.validate_profile({'mtp':True,'draft':str(self.draft),'draft_max':3},self.model))
             self.assertEqual(args[args.index('--spec-draft-n-max')+1],'3')
@@ -1841,5 +1841,201 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaises(m.ManagerError) as err:
             m.model_by_id(self.model['id'])
         self.assertEqual(err.exception.code,'model_unlisted')
+
+    def test_gemma4_family_draft_matching_profile_and_vram(self):
+        def write_gemma_gguf(path, fields, names=()):
+            def s(text):
+                b=text.encode(); return struct.pack('<Q', len(b))+b
+            def value(v):
+                if isinstance(v, str): return struct.pack('<I', 8)+s(v)
+                if isinstance(v, bool): return struct.pack('<I?', 7, v)
+                if isinstance(v, list) and v and isinstance(v[0], bool):
+                    return struct.pack('<IIQ', 9, 7, len(v))+struct.pack(f'<{len(v)}?', *v)
+                if isinstance(v, list):
+                    return struct.pack('<IIQ', 9, 4, len(v))+struct.pack(f'<{len(v)}I', *v)
+                return struct.pack('<II', 4, v)
+            kv=b''.join(s(k)+value(v) for k, v in fields.items())
+            infos=b''.join(s(n)+struct.pack('<IQIQ', 1, 8, 0, 32*i) for i, n in enumerate(names))
+            head=b'GGUF'+struct.pack('<IQQ', 3, len(names), len(fields))+kv+infos
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(head+b'\0'*(-len(head)%32)+b'w'*32*len(names))
+
+        def gemma_target(name, layers=30, embd=2816, head=16, experts=128):
+            kvh=[8,8,8,8,8,2]*(layers//6) if experts else [16]*(layers)
+            pat=[True,True,True,True,True,False]*(layers//6)
+            f={'general.architecture':'gemma4', 'general.name':name,
+               'gemma4.block_count':layers, 'gemma4.context_length':262144,
+               'gemma4.embedding_length':embd, 'gemma4.feed_forward_length':2112 if experts else 21504,
+               'gemma4.attention.head_count':head, 'gemma4.attention.head_count_kv':kvh,
+               'gemma4.attention.key_length':512, 'gemma4.attention.value_length':512,
+               'gemma4.attention.key_length_swa':256, 'gemma4.attention.value_length_swa':256,
+               'gemma4.attention.sliding_window':1024, 'gemma4.attention.sliding_window_pattern':pat,
+               'gemma4.attention.shared_kv_layers':0}
+            if experts:
+                f.update({'gemma4.expert_count':experts, 'gemma4.expert_used_count':8,
+                          'gemma4.expert_feed_forward_length':704})
+            return f
+
+        def gemma_assistant(name, embd_out=2816, head=16, ctx=262144):
+            return {'general.architecture':'gemma4-assistant', 'general.name':name,
+                    'gemma4-assistant.block_count':4, 'gemma4-assistant.nextn_predict_layers':4,
+                    'gemma4-assistant.context_length':ctx, 'gemma4-assistant.embedding_length':1024,
+                    'gemma4-assistant.embedding_length_out':embd_out,
+                    'gemma4-assistant.attention.head_count':head,
+                    'gemma4-assistant.attention.key_length':512,
+                    'gemma4-assistant.attention.value_length':512,
+                    'gemma4-assistant.attention.shared_kv_layers':4}
+
+        mroot=self.root/'models'/'gemma'
+        g26=mroot/'26b'/'gemma-4-26B-A4B-it-Q8_0.gguf'
+        d26_qat=mroot/'26b_qat'/'mtp-gemma-4-26B-A4B-it.gguf'
+        d26=mroot/'26b'/'mtp-gemma-4-26B-A4B-it.gguf'
+        med=mroot/'medgemma'/'medgemma-2-26B-A4B-it-UD-Q8_K_XL.gguf'
+        g31=mroot/'31b'/'gemma-4-31B-it-Q8_0.gguf'
+        d31=mroot/'31b'/'mtp-gemma-4-31B-it.gguf'
+        write_gemma_gguf(g26, gemma_target('Gemma-4-26B-A4B-It'), ['blk.0.ffn_gate_up_exps.weight', 'blk.0.ffn_down_exps.weight'])
+        write_gemma_gguf(med, gemma_target('Medgemma-2-26B-A4B-It'), ['blk.0.ffn_gate_up_exps.weight', 'blk.0.ffn_down_exps.weight'])
+        write_gemma_gguf(g31, gemma_target('Gemma-4-31B-It', layers=60, embd=5376, head=32, experts=0))
+        write_gemma_gguf(d26_qat, gemma_assistant('26B A4B Assistant', embd_out=2816, head=16, ctx=131072))
+        write_gemma_gguf(d26, gemma_assistant('26B A4B', embd_out=2816, head=16, ctx=262144))
+        write_gemma_gguf(d31, gemma_assistant('31B', embd_out=5376, head=32, ctx=262144))
+
+        cat=m.catalog(True)
+        self.assertEqual(cat['version'], 5)
+        by_path={x['path']:x for x in cat['models']}
+        e26, emed, e31 = by_path[str(g26.resolve())], by_path[str(med.resolve())], by_path[str(g31.resolve())]
+        ed26, ed31 = by_path[str(d26.resolve())], by_path[str(d31.resolve())]
+        self.assertEqual(e26['family'], m.GEMMA4_26B_FAMILY)
+        self.assertEqual(emed['family'], m.GEMMA4_26B_FAMILY)
+        self.assertEqual(e31['family'], m.GEMMA4_31B_FAMILY)
+        self.assertEqual(ed26['role'], 'draft')
+        self.assertEqual(ed31['role'], 'draft')
+
+        self.assertTrue(m.draft_matches(e26, str(d26.resolve())))
+        self.assertTrue(m.draft_matches(emed, str(d26.resolve())))
+        self.assertFalse(m.draft_matches(e26, str(d31.resolve())))
+        self.assertTrue(m.draft_matches(e31, str(d31.resolve())))
+        self.assertFalse(m.draft_matches(e31, str(d26.resolve())))
+
+        # MedGemma 2 has no sibling draft and must prefer the 262K 26B draft over the 131K QAT draft
+        prof_med=m.handle('profile', {'id': emed['id']})
+        self.assertTrue(prof_med['companions']['mtp_file'])
+        self.assertIn(str(d26.resolve()), prof_med['companions']['draft_paths'])
+        self.assertNotIn(str(d31.resolve()), prof_med['companions']['draft_paths'])
+        self.assertTrue(prof_med['profile']['mtp'])
+        self.assertEqual(prof_med['profile']['draft'], str(d26.resolve()))
+        self.assertEqual(prof_med['profile']['batch'], 2048)
+        self.assertEqual(prof_med['profile']['ubatch'], 2048)
+        self.assertEqual(prof_med['companions']['thinking_levels'], ['off', 'high'])
+
+        # Validation rejects mismatched 31B draft for 26B model
+        with self.assertRaises(m.ManagerError) as err:
+            m.validate_profile({'mtp': True, 'draft': str(d31.resolve()), 'vision': False}, emed)
+        self.assertEqual(err.exception.code, 'draft_mismatch')
+
+        # Valid profile emits draft-mtp and --reasoning on without --reasoning-effort
+        cfg=m.validate_profile({'mtp': True, 'draft': str(d26.resolve()), 'thinking': 'high', 'vision': False}, emed)
+        args=m.argv(emed, cfg)
+        self.assertIn('-md', args)
+        self.assertEqual(args[args.index('-md')+1], str(d26.resolve()))
+        self.assertIn('draft-mtp', args[args.index('--spec-type')+1])
+        self.assertEqual(args[args.index('--reasoning')+1], 'on')
+        self.assertNotIn('--reasoning-effort', args)
+
+        # EXPERT_TENSOR recognizes fused ffn_gate_up_exps.weight
+        self.assertIsNotNone(m.EXPERT_TENSOR.match('blk.0.ffn_gate_up_exps.weight'))
+
+        # gpu_need_gemma4 fits 26B Q8_0 (25 GiB weights) comfortably in a 64 GiB carve with 0 host layers
+        tb={'blk.0.ffn_gate_up_exps.weight': 25 << 30}
+        meta_med=m.metadata(med)
+        need=m.gpu_need_gemma4(emed, meta_med, cfg, tb)
+        self.assertIsNotNone(need)
+        self.assertLess(need, 40 << 30)
+        with patch.object(m, 'tensor_bytes', return_value=tb):
+            self.assertEqual(m.host_expert_layers(emed, cfg, dedicated=64 << 30, others=0), [])
+
+        # Round 2 defaults: Gemma 4 26B Q8_0/UD-Q8 turns trunk_decode_q6k on; dense 31B keeps it off
+        self.assertTrue(prof_med['profile']['trunk_decode_q6k'])
+        prof_26=m.handle('profile', {'id': e26['id']})
+        self.assertTrue(prof_26['profile']['trunk_decode_q6k'])
+        self.assertEqual(prof_26['profile']['draft_max'], 3)
+        prof_31=m.handle('profile', {'id': e31['id']})
+        self.assertFalse(prof_31['profile']['trunk_decode_q6k'])
+
+        env_med=m.runtime_environment(prof_med['profile'], emed)
+        self.assertEqual(env_med['LLAMA_MMB_MIN_T'], '256')
+        self.assertEqual(env_med['LLAMA_TRUNK_DECODE_Q6K'], '1')
+        self.assertEqual(env_med['STRIX_OUTPUT_DECODE_Q6K'], '1')
+        self.assertEqual(env_med['STRIX_DRAFT_OUTPUT_IQ4XS'], '1')
+
+        env_31=m.runtime_environment(prof_31['profile'], e31)
+        self.assertEqual(env_31['LLAMA_TRUNK_DECODE_Q6K'], '0')
+        self.assertEqual(env_31['STRIX_OUTPUT_DECODE_Q6K'], '1')
+
+        # gpu_need_gemma4 accounts for trunk_decode_q6k twin + tied token_embd.weight
+        tb_tied={'blk.0.ffn_gate_up_exps.weight': 25 << 30, 'token_embd.weight': 1 << 30}
+        cfg_notwin=dict(cfg, trunk_decode_q6k=False)
+        cfg_twin=dict(cfg, trunk_decode_q6k=True)
+        with patch.object(m, 'trunk_twin_bytes', return_value=2 << 30):
+            diff=m.gpu_need_gemma4(emed, meta_med, cfg_twin, tb_tied) - m.gpu_need_gemma4(emed, meta_med, cfg_notwin, tb_tied)
+        self.assertGreater(diff, int(2.7 * (1 << 30)))
+
+    @patch.object(m, 'dedicated_vram_bytes', return_value=110 << 30)
+    def test_nemochonk_external_mtp_and_round2_env(self, carve):
+        folder = self.root / 'models' / 'nemochonk'
+        target = folder / 'NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL.gguf'
+        draft = folder / 'mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf'
+        heads = [int(layer in (3,7,12,17,22,27,32,36)) for layer in range(40)]
+        shape = {'block_count':40,'context_length':262144,'embedding_length':3072,'attention.head_count':16,
+                 'attention.head_count_kv':heads,'attention.key_length':256,'attention.value_length':256,
+                 'attention.indexer.key_length':128,'nextn_predict_layers':0,'expert_used_count':10,
+                 'expert_feed_forward_length':[0,0,0]+[4096]*37,'ssm.conv_kernel':4,'ssm.inner_size':1536,
+                 'ssm.state_size':128,'ssm.group_count':24}
+        tiny_header(target, {'general.architecture':'nemochonk','general.file_type':7,
+                             'general.name':'NemoChonk Nano 95B A7B Preview',
+                             **{'nemochonk.'+k:v for k,v in shape.items()}},
+                    ['token_embd.weight','output.weight','blk.0.attn_qkv.weight'])
+        dshape = dict(shape, block_count=41, nextn_predict_layers=1)
+        dshape['attention.head_count_kv'] = heads + [1]
+        dshape['expert_feed_forward_length'] = [0, 0, 0] + [4096] * 38
+        tiny_header(draft, {'general.architecture':'nemochonk','general.file_type':7,
+                            'general.name':'NemoChonk Nano 95B A7B Preview MTP',
+                            **{'nemochonk.'+k:v for k,v in dshape.items()}},
+                    ['token_embd.weight','output.weight','blk.40.nextn.eh_proj.weight'])
+
+        cat = m.catalog(True)
+        by_path = {x['path']: x for x in cat['models']}
+        enemo = by_path[str(target.resolve())]
+        edraft = by_path[str(draft.resolve())]
+        self.assertEqual(enemo['role'], 'model')
+        self.assertEqual(edraft['role'], 'draft')
+        self.assertEqual(enemo['family'], m.NEMO_FAMILY)
+        self.assertTrue(m.draft_matches(enemo, str(draft.resolve())))
+
+        with patch.object(m, 'tensor_bytes', return_value={'blk.0.attn_qkv.weight': 50 << 30}):
+            prof = m.handle('profile', {'id': enemo['id']})
+        self.assertTrue(prof['companions']['mtp_file'])
+        self.assertEqual(prof['companions']['draft_paths'], [str(draft.resolve())])
+        self.assertTrue(prof['profile']['mtp'])
+        self.assertEqual(prof['profile']['draft'], str(draft.resolve()))
+        self.assertEqual(prof['profile']['draft_max'], 2)
+
+        with patch.object(m, 'tensor_bytes', return_value={'blk.0.attn_qkv.weight': 50 << 30}):
+            cfg = m.validate_profile(prof['profile'], enemo)
+        args = m.argv(enemo, cfg)
+        self.assertIn('-md', args)
+        self.assertEqual(args[args.index('-md') + 1], str(draft.resolve()))
+        self.assertEqual(args[args.index('-ngld') + 1], '99')
+        self.assertEqual(args[args.index('--spec-type') + 1], 'draft-mtp')
+        self.assertEqual(args[args.index('--spec-draft-n-max') + 1], '2')
+
+        env = m.runtime_environment(cfg, enemo)
+        self.assertEqual(env['LLAMA_MMB'], '1')
+        self.assertEqual(env['LLAMA_MMB_BF16W'], '1')
+        self.assertEqual(env['LLAMA_MMB_MIN_T'], '512')
+        self.assertEqual(env['STRIX_BF16_DECODE_Q6K'], '1')
+        self.assertEqual(env['STRIX_OUTPUT_DECODE_Q6K'], '1')
+        self.assertEqual(env['LLAMA_TRUNK_DECODE_Q6K'], '1')
+        self.assertEqual(env['STRIX_DRAFT_OUTPUT_IQ4XS'], '1')
 
 if __name__=='__main__':unittest.main()

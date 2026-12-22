@@ -7621,6 +7621,54 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_node_count  = 3;
                 break;
             }
+        } else if (op == GGML_OP_MUL_MAT_ID &&
+                   ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU }, { i + 3 })) {
+            const int out_nodes[] = { i + 3 };
+            ggml_tensor * mmid = cgraph->nodes[i];
+            ggml_tensor * v0   = cgraph->nodes[i + 1];
+            ggml_tensor * v1   = cgraph->nodes[i + 2];
+            ggml_tensor * glu  = cgraph->nodes[i + 3];
+            const bool pair_ok = (glu->src[0] == v0 && glu->src[1] == v1) || (glu->src[0] == v1 && glu->src[1] == v0);
+            if (pair_ok && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_nodes, 1) &&
+                ggml_cuda_mmb_supported_glu(mmid->src[0], mmid->src[0], mmid->src[1], mmid->src[2], glu)) {
+                ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, mmid->src[0], mmid->src[0], mmid->src[1], mmid->src[2], glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 4;
+                break;
+            }
+            static const int mmvq_gate_up = getenv("STRIX_MMVQ_GATE_UP") ? atoi(getenv("STRIX_MMVQ_GATE_UP")) : 1;
+            const ggml_type gu_type = mmid->src[0]->type;
+            const bool gu_type_ok = mmvq_gate_up >= 2 || (mmvq_gate_up == 1 && (gu_type == GGML_TYPE_Q4_0 || gu_type == GGML_TYPE_Q8_0));
+            if (gu_type_ok && pair_ok && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_nodes, 1) &&
+                glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) && ggml_get_op_params_i32(glu, 1) == 0 &&
+                ggml_is_contiguous(mmid->src[0]) && ggml_is_contiguous(mmid->src[1]) &&
+                ggml_cuda_should_fuse_mul_mat_vec_q(mmid)) {
+                const ggml_tensor * gview = glu->src[0];
+                const ggml_tensor * uview = glu->src[1];
+                const int64_t M = glu->ne[0];
+                if (gview->view_src == mmid && uview->view_src == mmid && M > 0 &&
+                    mmid->src[0]->ne[1] == 2 * M && mmid->ne[0] == 2 * M &&
+                    gview->view_offs == 0 && uview->view_offs == (size_t) M * mmid->nb[0]) {
+                    ggml_tensor gate_w = *mmid->src[0];
+                    gate_w.ne[1] = M;
+                    ggml_tensor up_w = gate_w;
+                    up_w.data = (char *) up_w.data + (size_t) M * up_w.nb[1];
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.gate      = &gate_w;
+                    fusion_data.glu_op    = ggml_get_glu_op(glu);
+                    fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                    static unsigned hits = 0;
+                    if (hits++ < 2) {
+                        fprintf(stderr, "MMVQ_GATE_UP fused: M=%lld K=%lld T=%lld type=%s glu=%d\n",
+                            (long long) M, (long long) gate_w.ne[0], (long long) glu->ne[2],
+                            ggml_type_name(gate_w.type), (int) fusion_data.glu_op);
+                    }
+                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, &up_w, mmid->src[1], mmid->src[2], glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 4;
+                    break;
+                }
+            }
         }
     }
 
@@ -8664,7 +8712,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor * t = cgraph->nodes[i];
-            if (t->op == GGML_OP_MUL_MAT && (t->src[0]->type == GGML_TYPE_IQ4_NL || t->src[0]->type == GGML_TYPE_Q6_K) && ggml_cuda_mmb_supported_mm(t->src[0], t->src[1], t)) ggml_cuda_mmb_shadow_prepare(*cuda_ctx, t->src[0]);
+            if (t->op == GGML_OP_MUL_MAT && t->type == GGML_TYPE_F32 && t->src[1]->type == GGML_TYPE_F32 &&
+                ggml_nrows(t) >= 256 && t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 && t->src[0]->ne[1] <= 32768) {
+                const ggml_type wt = t->src[0]->type;
+                if (wt == GGML_TYPE_IQ4_NL || wt == GGML_TYPE_Q6_K || wt == GGML_TYPE_Q4_K ||
+                    wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_Q4_0) {
+                    ggml_cuda_mmb_shadow_prepare(*cuda_ctx, t->src[0]);
+                }
+            }
             if (t->op == GGML_OP_MUL_MAT && t->src[0]->type == GGML_TYPE_F32 && t->src[0]->ne[1] <= 64 && t->src[1]->ne[1] > 64) ggml_cuda_mmb_f16w_prepare(*cuda_ctx, t->src[0]);
         }
     }
@@ -8687,8 +8742,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         auto reads = [](const ggml_tensor * t, const ggml_tensor * x) { for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == x || t->src[s]->view_src == x) return true; return false; };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor * glu = cgraph->nodes[i];
-            if (glu->op != GGML_OP_GLU || !glu->src[0] || !glu->src[1] || glu->src[0]->op != GGML_OP_MUL_MAT_ID) continue;
-            if (!ggml_cuda_mmb_supported_glu(glu->src[0]->src[0], glu->src[1]->src[0], glu->src[0]->src[1], glu->src[0]->src[2], glu)) continue;
+            if (glu->op != GGML_OP_GLU || !glu->src[0] || !glu->src[1]) continue;
+            const ggml_tensor * gw = nullptr, * uw = nullptr, * s1 = nullptr, * ids = nullptr;
+            if (glu->src[0]->op == GGML_OP_MUL_MAT_ID && glu->src[1]->op == GGML_OP_MUL_MAT_ID) {
+                gw = glu->src[0]->src[0]; uw = glu->src[1]->src[0]; s1 = glu->src[0]->src[1]; ids = glu->src[0]->src[2];
+            } else if (glu->src[0]->op == GGML_OP_VIEW && glu->src[1]->op == GGML_OP_VIEW &&
+                       glu->src[0]->view_src && glu->src[0]->view_src == glu->src[1]->view_src &&
+                       glu->src[0]->view_src->op == GGML_OP_MUL_MAT_ID) {
+                const ggml_tensor * mmid = glu->src[0]->view_src;
+                gw = uw = mmid->src[0]; s1 = mmid->src[1]; ids = mmid->src[2];
+            }
+            if (!gw || !ggml_cuda_mmb_supported_glu(gw, uw, s1, ids, glu)) continue;
             bool ok = true; int nread = 0;
             for (int n = i + 1; n < cgraph->n_nodes && ok; ++n) {
                 const ggml_tensor * t = cgraph->nodes[n];

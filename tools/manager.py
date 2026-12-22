@@ -86,6 +86,8 @@ QWEN4_FAMILY = 'Qwen4-35B-A3B'
 # loads an MTP-only GGUF with its own embeddings and head). Known by its name, since a Qwen3.5 file of the same shape has
 # another MTP block. It runs on the kernels its shapes meet; none are its own yet.
 QWEN36_FAMILY = 'Qwen3.6-35B-A3B'
+GEMMA4_26B_FAMILY = 'Gemma-4-26B-A4B'
+GEMMA4_31B_FAMILY = 'Gemma-4-31B'
 # the architectures whose drafts may come from a draft file of the MTP block alone, besides qwen4exp's
 DRAFT_FILE_ARCHS = ('qwen35moe',)
 # Unsloth's shared-Q4_K_M MTP head plus its own IQ4_XS copy of the LM head (tools/make_draft_head.py).
@@ -204,7 +206,7 @@ ERRORS = {
     'mmproj_missing': 'No vision projector ({name}) beside the model: add it, pick a file, or turn image input off',
     'qsa_architecture': 'Sparse attention (QSA) requires a qwen4exp model',
     'qsa_needs_fa': 'Sparse attention (QSA) needs Flash Attention on',
-    'mtp_architecture': 'MTP is enabled for qwen4exp models, models with their own MTP layer and Qwen3.6-35B-A3B with an MTP draft file only',
+    'mtp_architecture': 'MTP is enabled for qwen4exp models, models with their own MTP layer, Qwen3.6-35B-A3B with an MTP draft file and Gemma 4 with a matching assistant draft file only',
     'draft_missing': 'Add a matching MTP draft file to a model folder and rescan, or turn MTP off',
     'draft_mismatch': 'The draft {name} is not an MTP draft for this model',
     'head_mismatch': 'The draft head {head} does not belong to {base}',
@@ -643,9 +645,10 @@ def read_metadata(path):
                 '.ple.layers', '.ple.ngram_size', '.ple.conv_kernel', '.ssm.time_step_rank',
                 '.vision.spatial_merge_size', '.vision.image_size', '.vision.patch_size', '.vision.projection_dim', '.projector_type',
                 # and for other architectures (gpu_need_generic): their states, experts and appended MTP blocks
-                '.embedding_length', '.attention.head_count', '.feed_forward_length', '.attention.sliding_window',
+                '.embedding_length', '.embedding_length_out', '.attention.head_count', '.feed_forward_length', '.attention.sliding_window',
+                '.attention.sliding_window_pattern', '.attention.key_length_swa', '.attention.value_length_swa', '.attention.shared_kv_layers',
                 '.ssm.conv_kernel', '.ssm.inner_size', '.ssm.state_size', '.ssm.group_count',
-                '.expert_used_count', '.expert_feed_forward_length', '.nextn_predict_layers'))
+                '.expert_count', '.expert_used_count', '.expert_feed_forward_length', '.nextn_predict_layers'))
             val = value(u32(), keep)
             if keep and val is not None: meta[key] = val
         return meta
@@ -776,7 +779,7 @@ def catalog(refresh=False, _after_merge=False, roots=None):
     cached = read_json(DATA / 'catalog.json', None)
     if roots is None: roots = settings()['roots']
     nemo_enabled = NEMO_PROFILE.get('enabled') is True
-    if (cached and cached.get('version') == 4 and cached.get('nemochonk') is nemo_enabled
+    if (cached and cached.get('version') == 5 and cached.get('nemochonk') is nemo_enabled
             and not refresh and cached.get('roots') == roots): return cached
     found = []
     seen = set()
@@ -805,15 +808,19 @@ def catalog(refresh=False, _after_merge=False, roots=None):
                     if split:
                         shards = [path.with_name(name[:split.start()] + f'-{i:05}-of-{int(split[2]):05}.gguf') for i in range(1, int(split[2])+1)]
                     missing = [p.name for p in shards if not p.exists()]
-                    role = ('model' if nemo or glimmer else 'draft' if arch == 'dflash'
+                    role = ('draft' if arch in ('dflash', 'gemma4-assistant')
+                            else 'model' if glimmer or (nemo and not name.lower().startswith('mtp-'))
                             else 'projection' if name.lower().startswith('mmproj') or arch == 'clip'
-                            else 'head' if draft_head_name(name) else 'draft' if name.lower().startswith('mtp-') else 'model')
+                            else 'head' if draft_head_name(name)
+                            else 'draft' if name.lower().startswith('mtp-')
+                            else 'model')
                     label = NEMO_PROFILE['name'] if nemo else 'Muse Glimmer 1.5 30B' if glimmer else meta.get('general.name', path.stem)
                     found.append(dict(id=key, path=str(path), name=label,
                                       filename=name, architecture=meta.get('general.architecture', 'unknown'),
                                       size=sum(p.stat().st_size for p in shards if p.exists()), shards=len(shards),
                                       missing=missing, role=role, context=next((v for k,v in meta.items() if k.endswith('.context_length')), None),
-                                      quant=quant_label(name, meta), family=NEMO_FAMILY if nemo else GLIMMER_FAMILY if glimmer else qwen4exp_family(meta)))
+                                      quant=quant_label(name, meta),
+                                      family=NEMO_FAMILY if nemo else GLIMMER_FAMILY if glimmer else gemma4_family(meta) if arch == 'gemma4' else qwen4exp_family(meta)))
                 except (OSError, ValueError, struct.error) as exc:
                     found.append(dict(id=key, path=str(path), filename=name, name=path.stem, error=str(exc), role='invalid', size=0))
     # a rescan is also when a downloaded draft head gets merged with its shared draft; the merged
@@ -822,7 +829,7 @@ def catalog(refresh=False, _after_merge=False, roots=None):
     if merged:
         result = catalog(True, _after_merge=True, roots=roots)
     else:
-        result = {'version': 4, 'nemochonk': nemo_enabled, 'models': sorted(found, key=lambda x: (x['role'], x['filename'])),
+        result = {'version': 5, 'nemochonk': nemo_enabled, 'models': sorted(found, key=lambda x: (x['role'], x['filename'])),
                   'roots': roots, 'scanned_at': dt.datetime.now().astimezone().isoformat()}
     if refresh and not _after_merge:
         result.update(merged=merged, merge_errors=errors)
@@ -858,10 +865,23 @@ def qwen4exp_family(meta):
     return None
 
 
+def gemma4_family(meta):
+    if meta.get('general.architecture') != 'gemma4': return None
+    layers, embd = meta.get('gemma4.block_count'), meta.get('gemma4.embedding_length')
+    experts = meta.get('gemma4.expert_count') or 0
+    if layers == 30 and embd == 2816 and experts == 128: return GEMMA4_26B_FAMILY
+    if layers == 60 and embd == 5376 and not experts: return GEMMA4_31B_FAMILY
+    return None
+
+
 def family_of(model):
     arch = model.get('architecture')
     if arch == 'muse-glimmer': return GLIMMER_FAMILY
     if arch == 'nemochonk': return NEMO_FAMILY
+    if arch == 'gemma4':
+        if 'family' in model: return model['family']
+        try: return gemma4_family(metadata(Path(model['path'])))
+        except (OSError, ValueError, struct.error): return None
     if arch == 'qwen4exp':
         if 'family' in model: return model['family']
         try: return qwen4exp_family(metadata(Path(model['path'])))
@@ -885,6 +905,10 @@ def draft_candidates(model):
     if family == GLIMMER_FAMILY:
         return [entry['path'] for entry in catalog()['models'] if entry['role'] == 'draft'
                 and entry.get('architecture') == 'dflash' and not entry.get('missing') and draft_matches(model, entry['path'])]
+    if arch == 'gemma4':
+        return [entry['path'] for entry in catalog()['models']
+                if entry['role'] == 'draft' and not entry.get('error') and not entry.get('missing')
+                and entry.get('architecture') == 'gemma4-assistant' and draft_matches(model, entry['path'])]
     return [entry['path'] for entry in catalog()['models']
             if entry['role'] == 'draft' and not entry.get('error') and not entry.get('missing')
             and entry.get('architecture') == arch and family
@@ -899,7 +923,12 @@ def file_draft(model):
     if not family_of(model) or builtin_mtp(model): return None
     folder = Path(model['path']).parent
     drafts = draft_candidates(model)
-    drafts.sort(key=lambda p: (Path(p).parent != folder, p))
+    if model.get('architecture') == 'gemma4':
+        by_path = {e['path']: e for e in catalog()['models']}
+        drafts.sort(key=lambda p: (Path(p).parent != folder, -(by_path.get(p, {}).get('context') or 0),
+                                   -(by_path.get(p, {}).get('size') or 0), p))
+    else:
+        drafts.sort(key=lambda p: (Path(p).parent != folder, p))
     return drafts[0] if drafts else None
 
 
@@ -921,6 +950,12 @@ def draft_matches(model, path):
         return (d.get('general.architecture') == 'dflash' and d.get('dflash.block_size') == 16
                 and d.get('dflash.target_layers') == [2, 14, 26, 38, 50] and d.get('dflash.block_count') == 5
                 and d.get('dflash.embedding_length') == t.get('muse-glimmer.embedding_length') == 6656)
+    if arch == 'gemma4':
+        return (d.get('general.architecture') == 'gemma4-assistant'
+                and bool(t.get('gemma4.embedding_length'))
+                and d.get('gemma4-assistant.embedding_length_out') == t.get('gemma4.embedding_length')
+                and d.get('gemma4-assistant.attention.head_count') == t.get('gemma4.attention.head_count')
+                and d.get('gemma4-assistant.attention.key_length') == t.get('gemma4.attention.key_length'))
     return (d.get('general.architecture') == arch and (arch != 'qwen4exp' or qwen4exp_family(d) == family_of(model))
             and bool(appended_blocks(d, arch))
             and d.get(f'{arch}.embedding_length') == t.get(f'{arch}.embedding_length'))
@@ -931,7 +966,7 @@ def family_draft(model=None):
     EXL3 prefers a draft with its own output head since its output rotation mixes 128 rows."""
     if model:
         family = family_of(model)
-        if family in (QWEN36_FAMILY, QWEN4_FAMILY, GLIMMER_FAMILY): return file_draft(model)
+        if family in (QWEN36_FAMILY, QWEN4_FAMILY, GLIMMER_FAMILY, GEMMA4_26B_FAMILY, GEMMA4_31B_FAMILY, NEMO_FAMILY): return file_draft(model)
         if family != MODEL_FAMILY: return None
     own = is_exl3(model)
     drafts = draft_candidates(model)
@@ -958,6 +993,10 @@ def profile(model):
         default.update(context=32768, kv='f16', parallel=1, gpu_layers=99, host_experts=False, draft_max=2,
                        batch=2048, ubatch=2048 if room >= 63 << 30 else 1024,
                        thinking='high', image_min_tokens=0)
+    if model.get('architecture') == 'gemma4':
+        default.update(batch=2048, ubatch=2048, draft_max=3)
+        if family == GEMMA4_26B_FAMILY and str(model.get('quant', '')).upper().startswith(('Q8_0', 'Q8_K', 'UD-Q8')):
+            default['trunk_decode_q6k'] = True
     if family == QWEN4_FAMILY:
         # Measured 2026-12-04 on the official Q4_K_M with its Q4_0 draft file, 8K context, two 400-token answers:
         # 54.5 tok/s without drafts, 72.3 with one drafted token a step, 72.2 with two, 63.0 with three (84% / 58% /
@@ -1003,6 +1042,10 @@ def profile(model):
         cfg['mmproj'], cfg['vision'] = '', cfg['vision'] and default['vision']
     if type(cfg['thinking']) is bool: cfg['thinking'] = 'high' if cfg['thinking'] else 'off'
     if family == QWEN4_FAMILY and cfg['thinking'] == 'medium': cfg['thinking'] = 'high'
+    if model.get('architecture') == 'gemma4':
+        if cfg['draft'] and not draft_matches(model, cfg['draft']):
+            cfg['draft'], cfg['mtp'] = default['draft'], cfg['mtp'] and bool(default['draft'])
+        if cfg['thinking'] in ('low', 'medium'): cfg['thinking'] = 'high'
     if family == GLIMMER_FAMILY:
         cfg.update(batch=GLIMMER_BATCH, ubatch=GLIMMER_BATCH)
         if cfg['thinking'] not in GLIMMER_EFFORTS: cfg['thinking'] = 'xhigh'
@@ -1012,7 +1055,12 @@ def profile(model):
     if family == NEMO_FAMILY:
         cfg['thinking'] = {'off':'low', 'medium':'high', 'xhigh':'max'}.get(cfg['thinking'], cfg['thinking'])
         cfg['draft_max'] = min(cfg['draft_max'], 3)
-        cfg['draft'], cfg['mtp'] = '', cfg['mtp'] and default['mtp']
+        if builtin_mtp(model):
+            cfg['draft'], cfg['mtp'] = '', cfg['mtp'] and True
+        else:
+            if cfg['draft'] and not draft_matches(model, cfg['draft']):
+                cfg['draft'] = default['draft']
+            cfg['mtp'] = cfg['mtp'] and bool(cfg['draft'])
     # draft_min 0.3 in a profile saved before PROFILE_VERSION 2 is the old default, not a choice (see DEFAULTS)
     if saved.get('version', 1) < 2 and saved.get('draft_min') == 0.3: cfg['draft_min'] = DEFAULTS['draft_min']
     # Qwen3.6-35B-A3B leaves most of the carve free: the pool holds several full-length conversations (carve_kv_pool)
@@ -1066,6 +1114,14 @@ def validate_profile(raw, model, *, check_fit=True):
         if cfg['flash_attention'] != 'on': fail('qsa_needs_fa')
     if cfg['mtp'] and family == GLIMMER_FAMILY:
         if not cfg['draft'] or not draft_matches(model, checked_file(cfg['draft'])): fail('glimmer_draft')
+    elif cfg['mtp'] and model.get('architecture') == 'gemma4':
+        if not cfg['draft'] or not Path(cfg['draft']).is_file(): fail('draft_missing')
+        checked_file(cfg['draft'])
+        if not draft_matches(model, cfg['draft']): fail('draft_mismatch', name=Path(cfg['draft']).name)
+    elif cfg['mtp'] and model.get('architecture') == 'nemochonk' and not builtin_mtp(model):
+        if not cfg['draft'] or not Path(cfg['draft']).is_file(): fail('draft_missing')
+        checked_file(cfg['draft'])
+        if not draft_matches(model, cfg['draft']): fail('draft_mismatch', name=Path(cfg['draft']).name)
     elif cfg['mtp'] and model['architecture'] != 'qwen4exp':
         # a model with its own MTP block drafts from it; a qwen35moe one without from a draft file of the block alone
         if not builtin_mtp(model):
@@ -1187,7 +1243,7 @@ CPU_TENSORS = ('token_embd.weight', 'per_layer_token_embd.weight', 'per_layer_to
 # a layer's experts: the weights and, beside EXL3 ones, their rot_in / rot_out (F16 [K, experts] / [N, experts], 9.8 MB
 # a layer of the 4.05 bpw Qwen3.8-Flash-Next). The runtime creates those in the buffer of their weight, so the -ot
 # pattern that sends the weights to ROCm_Host takes them along, and their bytes move with the layer.
-EXPERT_TENSOR = re.compile(r'blk\.(\d+)\.ffn_(gate|up|down)_exps\.(c\d\.)?(weight|rot_in|rot_out)$')
+EXPERT_TENSOR = re.compile(r'blk\.(\d+)\.ffn_(gate_up|gate|up|down)_exps\.(c\d\.)?(weight|rot_in|rot_out)$')
 HOST_EXPERT_MARGIN = 2560 * MIB          # context overhead outside the buffer report (~1.5 GiB) plus headroom
 CARVE_USABLE = 0.96                      # the driver keeps the rest: at the 64 GB carve, dedicated tops out at 62.1 GiB
 # The carve is not all the server's. Other programs hold part of it (the desktop, browsers, Electron apps: 2.8 GiB on
@@ -1317,6 +1373,7 @@ def gpu_need_raw(model, cfg, tb):
     arch = meta.get('general.architecture')
     if arch == 'nemochonk': return gpu_need_nemo(model, meta, cfg, tb)
     if arch == 'muse-glimmer': return gpu_need_glimmer(model, meta, cfg, tb)
+    if arch == 'gemma4': return gpu_need_gemma4(model, meta, cfg, tb)
     if arch in DRAFT_FILE_ARCHS: return gpu_need_qwen35(model, meta, arch, cfg, tb)
     if qwen4exp_family(meta) == QWEN4_FAMILY: return gpu_need_qwen4(model, meta, cfg, tb)
     if arch != 'qwen4exp': return gpu_need_generic(model, meta, arch, cfg, tb)
@@ -1359,6 +1416,53 @@ GENERIC_FFN_ROWS = 3
 # and the draft context of a model's own MTP block, at its ubatch: with it Nemotron peaked at 57.9 GiB against 55.8
 # estimated at five rows (18 layers' experts in system memory, image input)
 GENERIC_DRAFT_FFN_ROWS = 6
+
+
+def gpu_need_gemma4(model, meta, cfg, tb):
+    """VRAM estimate for Gemma 4: 5:1 sliding-window pattern, separate SWA/global head dims, shared KV layers,
+    and shared-KV gemma4-assistant draft (no duplicate KV pool)."""
+    if not isinstance(meta.get('gemma4.block_count'), int): return None
+    need = sum(v for k, v in tb.items() if k not in CPU_TENSORS) * 1.01
+    n_layer = meta['gemma4.block_count']
+    shared = meta.get('gemma4.attention.shared_kv_layers') or 0
+    n_kv_layers = max(0, n_layer - shared)
+    pattern = meta.get('gemma4.attention.sliding_window_pattern')
+    if not isinstance(pattern, list): pattern = [False] * n_layer
+    raw_kvh = meta.get('gemma4.attention.head_count_kv')
+    kvh = list(raw_kvh[:n_layer]) if isinstance(raw_kvh, list) else [raw_kvh or 0] * n_layer
+    if len(kvh) < n_layer: kvh += [0] * (n_layer - len(kvh))
+    kl = meta.get('gemma4.attention.key_length') or 512
+    vl = meta.get('gemma4.attention.value_length') or kl
+    kl_swa = meta.get('gemma4.attention.key_length_swa') or kl
+    vl_swa = meta.get('gemma4.attention.value_length_swa') or kl_swa
+    window = meta.get('gemma4.attention.sliding_window') or 1024
+    cells, slots, ub = kv_pool_cells(cfg), cfg.get('parallel', 1), cfg['ubatch']
+    elem = KV_ELEM_BYTES.get(cfg['kv'], 2.0)
+    for i in range(n_kv_layers):
+        if i < len(pattern) and pattern[i]:
+            n, dim = min(cells, slots * window + ub), kl_swa + vl_swa
+        else:
+            n, dim = cells, kl + vl
+        need += n * kvh[i] * dim * elem
+
+    def biggest(key):
+        v = meta.get(f'gemma4.{key}')
+        return max(v or [0]) if isinstance(v, list) else (v or 0)
+    n_embd, n_head = biggest('embedding_length'), biggest('attention.head_count')
+    used, ff_exp, ff = biggest('expert_used_count'), biggest('expert_feed_forward_length'), biggest('feed_forward_length')
+    ffn_rows = max(ff, used * ff_exp)
+    mask = 2 if cfg.get('flash_attention', 'on') != 'off' else 4 + 4 * n_head
+    need += ub * (n_embd * GENERIC_EMBD_ROWS + ffn_rows * GENERIC_FFN_ROWS) * 4 + cells * ub * mask
+    if cfg.get('mtp') and cfg.get('draft') and Path(cfg['draft']).is_file():
+        need += Path(cfg['draft']).stat().st_size * 1.05 + 128 * MIB
+    if cfg.get('trunk_decode_q6k'):
+        need += trunk_twin_bytes(model_shards(model)) * 1.01
+        if 'output.weight' not in tb and tb.get('token_embd.weight'):
+            need += tb['token_embd.weight'] * (210 / 272) * 1.01
+    if cfg.get('vision'):
+        mm = mmproj_path(cfg, model)
+        if mm and mm.is_file(): need += mm.stat().st_size + VISION_EXTRA
+    return need
 
 
 def gpu_need_generic(model, meta, arch, cfg, tb):
@@ -1468,13 +1572,17 @@ def gpu_need_nemo(model, meta, cfg, tb):
     groups, state, inner = shape['ssm.group_count'], shape['ssm.state_size'], shape['ssm.inner_size']
     channels = groups * state + 3 * (groups * state + inner)
     recurrent = (shape['ssm.conv_kernel'] - 1) * channels + groups * state * state
-    rollback = cfg['draft_max'] if draft else 0
+    rollback = cfg['draft_max'] if (draft or (cfg.get('mtp') and cfg.get('draft'))) else 0
     need += 4 * slots * (1 + rollback) * (trunk - attention) * recurrent
     rows = 4 * max(qwen35_token_rows(meta, 'nemochonk'), 3 * channels + 3 * groups * state)
     mask = 8 if cfg['flash_attention'] == 'on' else 12 + 4 * shape['attention.head_count']
     need += ubatch * (rows + PROMPT_GROWTH_BYTES_PER_UBATCH_TOKEN + cells * mask)
     if draft:
         need += sum(size for name,size in tb.items() if name.startswith(draft_prefixes)) * 1.01
+        need += cells * (2 * width + index + DRAFT_MASK_BYTES_PER_CELL)
+        need += min(ubatch, draft_ubatch(cells)) * rows
+    elif cfg.get('mtp') and cfg.get('draft') and Path(cfg['draft']).is_file():
+        need += Path(cfg['draft']).stat().st_size * 1.05 + 768 * MIB
         need += cells * (2 * width + index + DRAFT_MASK_BYTES_PER_CELL)
         need += min(ubatch, draft_ubatch(cells)) * rows
     projector = mmproj_path(cfg, model) if cfg.get('vision') else None
@@ -1907,6 +2015,12 @@ def runtime_environment(cfg, model=None):
            if not k.upper().startswith(('LLAMA_', 'GGML_', 'STRIX_', 'GLIM_', 'FORK_', 'NEMO_'))}
     if model and model.get('architecture') in NATIVE_LAYERS:
         if model['architecture'] == 'muse-glimmer' and os.environ.get('GLIM_BLAS') == '0': env['GLIM_BLAS'] = '0'
+        if model['architecture'] == 'nemochonk':
+            env.update(
+                LLAMA_MMB='1', LLAMA_MMB_BF16W='1', LLAMA_MMB_MIN_T='512',
+                STRIX_BF16_DECODE_Q6K='1', STRIX_OUTPUT_DECODE_Q6K='1', LLAMA_TRUNK_DECODE_Q6K='1',
+            )
+            if cfg.get('mtp'): env['STRIX_DRAFT_OUTPUT_IQ4XS'] = '1'
         if not bundled_rocm(): env['PATH'] = str(ROCM_BIN) + os.pathsep + os.environ.get('PATH', '')
         return env
     env.update({k: str(v) for k, v in HIP_GATES.items()})
@@ -1921,6 +2035,10 @@ def runtime_environment(cfg, model=None):
     # read 23% fewer trunk bytes; prefill keeps the Q8_0 originals. No UI control - measured
     # prefill-neutral and 4% on decode for 2.9 GB, and at ctx 262144 it can stop a long prompt loading.
     env['LLAMA_TRUNK_DECODE_Q6K'] = '1' if cfg.get('trunk_decode_q6k', False) else '0'
+    if model and model.get('architecture') == 'gemma4':
+        env['LLAMA_MMB_MIN_T'] = '256'
+        env['STRIX_OUTPUT_DECODE_Q6K'] = '1'
+        if cfg.get('mtp'): env['STRIX_DRAFT_OUTPUT_IQ4XS'] = '1'
     # the server's prompt cache gets a disk tier (see DEFAULTS); the directory lives with the settings
     if cfg.get('prompt_cache_disk', False):
         env['STRIX_PROMPT_CACHE_DIR'] = str(DATA / 'prompt-cache')
@@ -1978,6 +2096,7 @@ def thinking_efforts(model):
     if family_of(model) == GLIMMER_FAMILY: return {level: level for level in GLIMMER_EFFORTS}
     if family_of(model) == NEMO_FAMILY: return {'low': 'low', 'high': 'high', 'max': 'max'}
     if family_of(model) == QWEN4_FAMILY: return {'off': None, 'low': 'low', 'high': 'high', 'xhigh': 'xhigh'}
+    if model.get('architecture') == 'gemma4': return {'off': None, 'high': None}
     return THINKING
 
 
@@ -1986,7 +2105,7 @@ def argv(model, cfg, net=None):
     if glimmer: cfg = dict(cfg, batch=GLIMMER_BATCH, ubatch=GLIMMER_BATCH)
     if model.get('architecture') == 'nemochonk':
         if NEMO_PROFILE.get('enabled') is not True: fail('model_unlisted')
-        if cfg.get('mtp') and not builtin_mtp(model): fail('mtp_architecture')
+        if cfg.get('mtp') and not builtin_mtp(model) and not (cfg.get('draft') and Path(cfg['draft']).is_file()): fail('mtp_architecture')
         if cfg.get('thinking') not in thinking_efforts(model): fail('thinking_level', levels=', '.join(thinking_efforts(model)))
     net = net or network()
     pool = kv_pool_cells(cfg)
@@ -2009,6 +2128,8 @@ def argv(model, cfg, net=None):
         if glimmer:
             args += ['--spec-type', 'draft-dflash', '--spec-draft-model', cfg['draft'], '--spec-draft-ngl', str(cfg['gpu_layers'])]
         else:
+            if not builtin_mtp(model) and cfg.get('draft'):
+                args += ['-md', cfg['draft'], '-ngld', str(cfg['gpu_layers'])]
             args += ['--spec-type', 'draft-mtp', '--spec-draft-p-min', str(cfg['draft_min'])]
         return args + ['--spec-draft-n-max', str(cfg['draft_max'])]
     if cfg.get('parallel', 1) > 1:
@@ -2022,8 +2143,9 @@ def argv(model, cfg, net=None):
     # --reasoning / --reasoning-effort (issue #15): what --chat-template-kwargs '{"enable_thinking":...}' used to set,
     # without upstream's deprecation warning. They set the same template kwargs, and a request's own
     # chat_template_kwargs or reasoning_effort still override them.
+    effort = thinking_efforts(model)[think]
     reasoning = (['--reasoning', 'off'] if think == 'off'
-                 else ['--reasoning', 'on', '--reasoning-effort', thinking_efforts(model)[think]])
+                 else ['--reasoning', 'on'] + (['--reasoning-effort', effort] if effort else []))
     # --no-cache-idle-slots: upstream saves AND clears every idle slot on each new task when the KV is unified
     # (-kvu, i.e. more than one slot), so talking to A, then B, then A read A back from disk and wrote B out,
     # ~6 s a switch for long conversations, although the cells were already allocated. Without it they stay
@@ -2037,7 +2159,7 @@ def argv(model, cfg, net=None):
             args += ['--image-min-tokens', str(cfg['image_min_tokens'])]
     host = host_expert_layers(model, cfg)
     if host:
-        args += ['-ot', r'blk\.(%s)\.ffn_(gate|up|down)_exps\.weight=ROCm_Host' % '|'.join(map(str, host))]
+        args += ['-ot', r'blk\.(%s)\.ffn_(gate_up|gate|up|down)_exps\.weight=ROCm_Host' % '|'.join(map(str, host))]
     # this runtime reads the per-layer embedding table itself with offset I/O, so it must not be
     # pinned to CPU memory. A model whose direct-read load stopped making progress on this PC loads through mmap
     # instead (issue #29: load_stalled / loader.json)
@@ -2950,7 +3072,7 @@ def handle(op, data):
                     'draft_head':any('-head-' in Path(p).name.lower() for p in [draft or '']),
                     'mtp_builtin':builtin,'family':family,'thinking_levels':list(thinking_efforts(m)),
                     'embedded_draft_pending':family==QWEN4_FAMILY and bool(appended_blocks(metadata(Path(m['path'])),'qwen4exp')),
-                    'mtp_file':family==GLIMMER_FAMILY or (m.get('architecture')=='qwen4exp' and bool(family)) or (m.get('architecture') in DRAFT_FILE_ARCHS and bool(family) and not builtin)}
+                    'mtp_file':family==GLIMMER_FAMILY or (m.get('architecture')=='qwen4exp' and bool(family)) or (m.get('architecture')=='gemma4' and bool(family)) or (m.get('architecture')=='nemochonk' and bool(family) and not builtin) or (m.get('architecture') in DRAFT_FILE_ARCHS and bool(family) and not builtin)}
         entries = catalog()['models']
         companions['draft_paths'] = draft_candidates(m) if companions['mtp_file'] else []
         companions['projector_paths'] = [x['path'] for x in entries if x['role'] == 'projection'

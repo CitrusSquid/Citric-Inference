@@ -2061,6 +2061,84 @@ struct common_speculative_draft_params {
 };
 '''),
     ],
+    os.path.join(tree, "common", "jinja", "lexer.cpp"): [
+        ('''            switch (last_token_type) {
+                case token::identifier:
+                case token::numeric_literal:
+                case token::string_literal:
+                case token::close_paren:
+                case token::close_square_bracket:
+                    // Part of a binary operator
+                    // a - 1, 1 - 1, true - 1, "apple" - 1, (1) - 1, a[1] - 1
+                    // Continue parsing normally
+                    break;
+                default: {
+                    // Is part of a unary operator
+                    // (-1), [-1], (1 + -1), not -1, -apple
+                    ++pos; // Consume the operator
+
+                    // Check for numbers following the unary operator
+                    std::string num = consume_numeric();
+                    std::string value = std::string(1, ch) + num;
+                    token::type t = num.empty() ? token::unary_operator : token::numeric_literal;
+                    // JJ_DEBUG("consumed unary operator or numeric literal: '%s'", value.c_str());
+                    tokens.push_back({t, value, start_pos});
+                    continue;
+                }
+            }''',
+         '''            bool is_binary_lhs = false;
+            switch (last_token_type) {
+                case token::identifier: {
+                    const std::string & prev = tokens.back().value;
+                    is_binary_lhs = (prev != "else" && prev != "if" && prev != "elif" &&
+                                     prev != "and" && prev != "or" && prev != "not" &&
+                                     prev != "in" && prev != "is" && prev != "set" &&
+                                     prev != "for" && prev != "return");
+                    break;
+                }
+                case token::numeric_literal:
+                case token::string_literal:
+                case token::close_paren:
+                case token::close_square_bracket:
+                    is_binary_lhs = true;
+                    break;
+                default:
+                    is_binary_lhs = false;
+                    break;
+            }
+            if (!is_binary_lhs) {
+                // Is part of a unary operator
+                // (-1), [-1], (1 + -1), not -1, else -1, -apple
+                ++pos; // Consume the operator
+
+                // Check for numbers following the unary operator
+                std::string num = consume_numeric();
+                std::string value = std::string(1, ch) + num;
+                token::type t = num.empty() ? token::unary_operator : token::numeric_literal;
+                // JJ_DEBUG("consumed unary operator or numeric literal: '%s'", value.c_str());
+                tokens.push_back({t, value, start_pos});
+                continue;
+            }'''),
+    ],
+    os.path.join(tree, "common", "jinja", "parser.cpp"): [
+        ('''    statement_ptr parse_unary_expression() {
+        if (is(token::unary_operator)) {
+            size_t start_pos = current;
+            auto op = next();
+            return mk_stmt<unary_expression>(start_pos, op, parse_unary_expression());
+        }
+        return parse_call_member_expression();
+    }''',
+         '''    statement_ptr parse_unary_expression() {
+        if (is(token::unary_operator) ||
+            (is(token::additive_binary_operator) && (peek().value == "-" || peek().value == "+"))) {
+            size_t start_pos = current;
+            auto op = next();
+            return mk_stmt<unary_expression>(start_pos, op, parse_unary_expression());
+        }
+        return parse_call_member_expression();
+    }'''),
+    ],
 }
 
 

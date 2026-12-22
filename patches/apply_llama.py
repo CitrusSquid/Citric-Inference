@@ -5701,25 +5701,60 @@ int64_t llama_decode_twin_max_tokens() {
 // -9% per token), while prefill keeps the Q8_0 originals, whose MMB path is faster. Costs the size of
 // the copies (2.9 GB on Qwen3.8-Flash-Next) and a few seconds at load.
 void llama_model::build_decode_twins() {
-    const char * e = getenv("LLAMA_TRUNK_DECODE_Q6K");
-    if (e == nullptr || atoi(e) == 0) {
+    const char * e_q8   = getenv("LLAMA_TRUNK_DECODE_Q6K");
+    const char * e_bf16 = getenv("STRIX_BF16_DECODE_Q6K");
+    const char * e_out  = getenv("STRIX_OUTPUT_DECODE_Q6K");
+    const char * e_drft = getenv("STRIX_DRAFT_OUTPUT_IQ4XS");
+    const bool q8_on    = e_q8   != nullptr && atoi(e_q8)   != 0;
+    const bool bf16_on  = e_bf16 != nullptr && atoi(e_bf16) != 0;
+    const bool draft_on = e_drft != nullptr && atoi(e_drft) != 0;
+    const bool out_on   = (e_out != nullptr) ? (atoi(e_out) != 0) : (q8_on || bf16_on);
+    if (!q8_on && !bf16_on && !draft_on) {
         return;
     }
-    const ggml_type ttype = GGML_TYPE_Q6_K;
+    const bool is_draft = arch == LLM_ARCH_GEMMA4_ASSISTANT ||
+                          (hparams.n_layer_nextn > 0 && !layers.empty() && layers[0].attn_norm == nullptr);
     const int64_t t0 = ggml_time_us();
 
-    std::map<ggml_backend_buffer_type_t, std::vector<std::pair<std::string, ggml_tensor *>>> groups;
-    for (const auto & [name, t] : tensors_by_name) {
-        if (t == nullptr || t->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(t) || t->buffer == nullptr) {
-            continue;
+    struct twin_req { std::string name; ggml_tensor * t; ggml_type dst_type; };
+    std::map<ggml_backend_buffer_type_t, std::vector<twin_req>> groups;
+    std::map<const ggml_tensor *, bool> seen;
+    auto consider = [&](const std::string & name, ggml_tensor * t, ggml_type dst_type) {
+        if (t == nullptr || !ggml_is_matrix(t) || t->buffer == nullptr || seen.count(t)) {
+            return;
         }
-        if (name == "token_embd.weight" || t->ne[0] % ggml_blck_size(ttype) != 0) {
-            continue;
+        if (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_BF16) {
+            return;
         }
-        groups[ggml_backend_buffer_get_type(t->buffer)].emplace_back(name, t);
+        if (t->ne[0] % ggml_blck_size(dst_type) != 0) {
+            return;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        if (ggml_backend_buft_is_host(buft)) {
+            return;
+        }
+        seen[t] = true;
+        groups[buft].push_back({name, t, dst_type});
+    };
+    if (q8_on || bf16_on) {
+        for (const auto & [name, t] : tensors_by_name) {
+            if (t == nullptr || name == "token_embd.weight") {
+                continue;
+            }
+            if ((q8_on && t->type == GGML_TYPE_Q8_0) || (bf16_on && t->type == GGML_TYPE_BF16)) {
+                consider(name, t, GGML_TYPE_Q6_K);
+            }
+        }
+    }
+    if (this->output != nullptr) {
+        if (draft_on && is_draft && (this->output->type == GGML_TYPE_Q8_0 || this->output->type == GGML_TYPE_BF16)) {
+            consider("output.weight", this->output, GGML_TYPE_IQ4_XS);
+        } else if (out_on && ((q8_on && this->output->type == GGML_TYPE_Q8_0) || (bf16_on && this->output->type == GGML_TYPE_BF16))) {
+            consider("output.weight", this->output, GGML_TYPE_Q6_K);
+        }
     }
     if (groups.empty()) {
-        LLAMA_LOG_WARN("%s: LLAMA_TRUNK_DECODE_Q6K set but no 2-D Q8_0 weights found\\n", __func__);
+        LLAMA_LOG_WARN("%s: decode twins requested but no eligible GPU 2-D Q8_0/BF16 weights found\\n", __func__);
         return;
     }
 
@@ -5732,11 +5767,12 @@ void llama_model::build_decode_twins() {
             throw std::runtime_error("failed to create decode twin context");
         }
         pimpl->twin_ctxs.emplace_back(ctx);
-        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs;
-        for (auto & [name, t] : list) {
-            ggml_tensor * twin = ggml_new_tensor_2d(ctx, ttype, t->ne[0], t->ne[1]);
-            ggml_format_name(twin, "%s.q6k", name.c_str());
-            pairs.emplace_back(t, twin);
+        struct twin_pair { ggml_tensor * t; ggml_tensor * twin; ggml_type dst_type; };
+        std::vector<twin_pair> pairs;
+        for (auto & req : list) {
+            ggml_tensor * twin = ggml_new_tensor_2d(ctx, req.dst_type, req.t->ne[0], req.t->ne[1]);
+            ggml_format_name(twin, "%s.%s", req.name.c_str(), ggml_type_name(req.dst_type));
+            pairs.push_back({req.t, twin, req.dst_type});
         }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         if (buf == nullptr) {
@@ -5745,15 +5781,18 @@ void llama_model::build_decode_twins() {
         pimpl->twin_bufs.emplace_back(buf);
         bytes += ggml_backend_buffer_get_size(buf);
 
-        const auto * q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
-        for (auto & [t, twin] : pairs) {
-            const int64_t n_per_row = t->ne[0];
-            const int64_t nrows     = t->ne[1];
-            std::vector<uint8_t> src(ggml_nbytes(t));
-            ggml_backend_tensor_get(t, src.data(), 0, src.size());
+        for (auto & p : pairs) {
+            const auto * traits = ggml_get_type_traits(p.t->type);
+            if (!traits || !traits->to_float) {
+                continue;
+            }
+            const int64_t n_per_row = p.t->ne[0];
+            const int64_t nrows     = p.t->ne[1];
+            std::vector<uint8_t> src(ggml_nbytes(p.t));
+            ggml_backend_tensor_get(p.t, src.data(), 0, src.size());
             std::vector<float> f32((size_t) n_per_row * nrows);
-            q8->to_float(src.data(), f32.data(), (int64_t) f32.size());
-            std::vector<uint8_t> dst(ggml_nbytes(twin));
+            traits->to_float(src.data(), f32.data(), (int64_t) f32.size());
+            std::vector<uint8_t> dst(ggml_nbytes(p.twin));
             const int64_t rows_per_thread = (nrows + n_threads - 1) / n_threads;
             std::vector<std::thread> workers;
             for (int w = 0; w < n_threads; ++w) {
@@ -5763,14 +5802,14 @@ void llama_model::build_decode_twins() {
                     break;
                 }
                 workers.emplace_back([&, first, count]() {
-                    ggml_quantize_chunk(ttype, f32.data(), dst.data(), first * n_per_row, count, n_per_row, nullptr);
+                    ggml_quantize_chunk(p.dst_type, f32.data(), dst.data(), first * n_per_row, count, n_per_row, nullptr);
                 });
             }
             for (auto & w : workers) {
                 w.join();
             }
-            ggml_backend_tensor_set(twin, dst.data(), 0, dst.size());
-            decode_twins[t] = twin;
+            ggml_backend_tensor_set(p.twin, dst.data(), 0, dst.size());
+            decode_twins[p.t] = p.twin;
             ++n_twins;
         }
     }
@@ -5780,9 +5819,13 @@ void llama_model::build_decode_twins() {
             g_decode_twins[t] = twin;
         }
     }
-    LLAMA_LOG_INFO("%s: %zu Q8_0 trunk tensors got %s decode twins (%.2f GiB, %d threads, %.1f s); used for batches of <= %lld tokens\\n",
-            __func__, n_twins, ggml_type_name(ttype), bytes / 1024.0 / 1024.0 / 1024.0, n_threads,
-            (ggml_time_us() - t0) / 1e6, (long long) llama_decode_twin_max_tokens());
+    const double gib = bytes / 1024.0 / 1024.0 / 1024.0;
+    const double secs = (ggml_time_us() - t0) / 1e6;
+    LLAMA_LOG_INFO("%s: %zu trunk/output tensors got decode twins (%.2f GiB, %d threads, %.1f s); used for batches of <= %lld tokens\\n",
+            __func__, n_twins, gib, n_threads, secs, (long long) llama_decode_twin_max_tokens());
+    fprintf(stderr, "%s: %zu tensors got decode twins (%.2f GiB, %.1f s, draft=%d, q8=%d, bf16=%d, out=%d, draft_iq4xs=%d); max_t=%lld\\n",
+            __func__, n_twins, gib, secs, (int) is_draft, (int) q8_on, (int) bf16_on, (int) out_on, (int) draft_on,
+            (long long) llama_decode_twin_max_tokens());
 }
 
 // strixllama: BF16 twins of the F32 weights whose every value is a bfloat16 - the MoE routers, the shared experts' gates,
@@ -6360,6 +6403,56 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
                 ignore_merges = true;
             } else if (
                 tokenizer_pre == "granite-embed-multi-97m") {
+'''),
+        ('''            case LLAMA_VOCAB_PRE_TYPE_TEKKEN:
+                // original regex from tokenizer.json
+                // "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+"
+                regex_exprs = {
+                    "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?((?=[\\\\p{L}\\\\p{M}])([^a-z]))*((?=[\\\\p{L}\\\\p{M}])([^A-Z]))+|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?((?=[\\\\p{L}\\\\p{M}])([^a-z]))+((?=[\\\\p{L}\\\\p{M}])([^A-Z]))*|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+",
+                };
+                break;
+''',
+         '''            case LLAMA_VOCAB_PRE_TYPE_TEKKEN:
+                // original regex from tokenizer.json
+                // "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+"
+                regex_exprs = {
+                    "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?((?=[\\\\p{L}\\\\p{M}])([^a-z]))*((?=[\\\\p{L}\\\\p{M}])([^A-Z]))+|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?((?=[\\\\p{L}\\\\p{M}])([^a-z]))+((?=[\\\\p{L}\\\\p{M}])([^A-Z]))*|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+",
+                };
+                break;
+            case LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3:
+                regex_exprs = {
+                    "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?((?=[\\\\p{L}\\\\p{M}])([^a-z]))*((?=[\\\\p{L}\\\\p{M}])([^A-Z]))+|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?((?=[\\\\p{L}\\\\p{M}])([^a-z]))+((?=[\\\\p{L}\\\\p{M}])([^A-Z]))*|\\\\p{N}{1,3}(?=(?:\\\\p{N}{3})*(?!\\\\p{N}))| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+",
+                };
+                break;
+'''),
+        ('''            } else if (
+                tokenizer_pre == "tekken" ||
+                tokenizer_pre == "pixtral") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_TEKKEN;
+                clean_spaces = false;
+                ignore_merges = true;
+                add_bos = true;
+''',
+         '''            } else if (
+                tokenizer_pre == "tekken" ||
+                tokenizer_pre == "pixtral") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_TEKKEN;
+                clean_spaces = false;
+                ignore_merges = true;
+                add_bos = true;
+            } else if (
+                tokenizer_pre == "tekken-num3") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3;
+                clean_spaces = false;
+                ignore_merges = true;
+                add_bos = true;
+'''),
+    ],
+    os.path.join(tree, "src", "llama-vocab.h"): [
+        ('''    LLAMA_VOCAB_PRE_TYPE_DOMYN_SMALL       = 63,
+''',
+         '''    LLAMA_VOCAB_PRE_TYPE_DOMYN_SMALL       = 63,
+    LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3       = 64,
 '''),
     ],
 }

@@ -48,7 +48,8 @@ export default function ConfigurationView() {
   // a Qwen3.6-35B-A3B file without that layer (LM Studio's) drafts from a draft file of the layer alone, as qwen4exp does
   const fileMtp = companions?.mtp_file ?? qsaModel
   // and runs only a draft of its own architecture
-  const drafts = catalog?.models.filter(m => m.role === 'draft' && m.architecture === (glimmer ? 'dflash' : model?.architecture) && companions?.draft_paths?.includes(m.path) !== false) || []
+  const draftArch = glimmer ? 'dflash' : model?.architecture === 'gemma4' ? 'gemma4-assistant' : model?.architecture
+  const drafts = catalog?.models.filter(m => m.role === 'draft' && m.architecture === draftArch && companions?.draft_paths?.includes(m.path) !== false) || []
   const running = !!status?.identity && status.model_path === model?.path
   const profileDirty = !!profile && !sameProfile(profile, saved)
   const [preview, setPreview] = useState<{ profile: Profile; fit: ContextPlan }>()

@@ -949,6 +949,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     if (GGML_CUDA_CC_IS_RDNA3_5(cc) && gqa_opt_applies && Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] * gqa_ratio_eff > 32) {
         return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // strixllama: RDNA3.5 WMMA for DKQ=DV=512 (Gemma 4 global attention layers).
+    // STRIX_FA_WMMA_512=0 off (falls back to TILE), 1 prefill (Q*gqa > 32), 2 also decode/MTP (Q*gqa >= 8).
+    static const int fa_wmma_512 = getenv("STRIX_FA_WMMA_512") ? atoi(getenv("STRIX_FA_WMMA_512")) : 0;
+    if (fa_wmma_512 > 0 && GGML_CUDA_CC_IS_RDNA3_5(cc) && gqa_opt_applies && Q->ne[0] == 512 && V->ne[0] == 512 &&
+            Q->ne[1] * gqa_ratio_eff >= (fa_wmma_512 >= 2 ? 8 : 33)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
 '''),
         ('''    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -4126,7 +4134,17 @@ template <int n_experts, bool has_bias, int spec = 0>
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
 ''',
-         '''            ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
+         '''            if constexpr (!has_bias) {
+                // strixllama: STRIX_TOPK_MOE_SPEC=0 off, -1 the STRIX_AB side (Gemma 4 26B uses 128 experts)
+                static const int spec_env = getenv("STRIX_TOPK_MOE_SPEC") ? atoi(getenv("STRIX_TOPK_MOE_SPEC")) : 1;
+                if ((spec_env > 0 || (spec_env < 0 && ggml_cuda_strix_ab())) && use_dpp && !config.use_sigmoid &&
+                        !config.use_sqrt_softplus && config.with_norm && !config.delayed_softmax) {
+                    ggml_cuda_kernel_launch(topk_moe_cuda<128, false, 1>, launch_params,
+                        logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config, use_dpp);
+                    break;
+                }
+            }
+            ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config, use_dpp);
             break;
 '''),
