@@ -1054,7 +1054,7 @@ def profile(model):
                    kv='f16', flash_attention='on', ngram_spec=False, prompt_cache_disk=False, trunk_decode_q6k=False)
     if family == NEMO_FAMILY:
         cfg['thinking'] = {'off':'low', 'medium':'high', 'xhigh':'max'}.get(cfg['thinking'], cfg['thinking'])
-        cfg['draft_max'] = min(cfg['draft_max'], 3)
+        cfg['draft_max'] = min(cfg['draft_max'], 2)
         if builtin_mtp(model):
             cfg['draft'], cfg['mtp'] = '', cfg['mtp'] and True
         else:
@@ -1077,7 +1077,7 @@ def validate_profile(raw, model, *, check_fit=True):
     if family == GLIMMER_FAMILY: cfg.update(batch=GLIMMER_BATCH, ubatch=GLIMMER_BATCH)
     if family == NEMO_FAMILY and NEMO_PROFILE.get('enabled') is not True: fail('model_unlisted')
     context_max = min(model.get('context') or KV_POOL_MAX, KV_POOL_MAX) if family in (QWEN4_FAMILY,NEMO_FAMILY,GLIMMER_FAMILY) else 262144
-    maximum = 15 if family == GLIMMER_FAMILY else 3 if family == NEMO_FAMILY else 8
+    maximum = 15 if family == GLIMMER_FAMILY else 2 if family == NEMO_FAMILY else 8
     bounds = dict(context=(512,context_max), gpu_layers=(0,999), threads=(1,32), batch=(32,32768), ubatch=(32,32768), draft_max=(1,maximum), parallel=(1,16),
                   prompt_cache_disk_mib=(1024,262144), kv_pool=(0,KV_POOL_MAX), image_min_tokens=(0,4096))
     for field, (low, high) in bounds.items():
