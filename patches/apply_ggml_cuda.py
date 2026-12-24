@@ -1643,8 +1643,90 @@ bool ggml_cuda_launch_mm_ids_bounded(
     }
 #else
 '''),
+        ('''template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_fp4(
+''',
+         '''#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+// K-major MXFP4 loader for repacked NemoChonk ffn_down_exps [K=4096, M=768, E=512].
+// Produces bit-identical x_qs and x_df LDS tiles as ggml_cuda_mmq_load_tiles_mxfp4.
+template <int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_km(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(i_max);
+    GGML_UNUSED(stride);
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(GGML_TYPE_MXFP4, J, fallback, GGML_PREC_Q8);
+    constexpr int I           = ggml_cuda_mmq_get_I(GGML_TYPE_MXFP4, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_TYPE_MXFP4, J, fallback, GGML_PREC_Q8);
+    constexpr int n_grps      = I / 16;
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K * 2);
+
+    const int tid       = threadIdx.y * warp_size + threadIdx.x;
+    const int kb0_local = kbx0 & 127;
+    const int row_total = kbx0 >> 7;
+    const int zt        = row_total / 768;
+    const int row0      = row_total - zt * 768;
+    const uint8_t * expert_base = (const uint8_t *) x + (size_t) zt * 1671168ULL;
+
+    auto transpose4x4 = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int base_row, int col_off) {
+        const uint32_t t0 = __builtin_amdgcn_perm(a1, a0, 0x05010400u);
+        const uint32_t t1 = __builtin_amdgcn_perm(a1, a0, 0x07030602u);
+        const uint32_t t2 = __builtin_amdgcn_perm(a3, a2, 0x05010400u);
+        const uint32_t t3 = __builtin_amdgcn_perm(a3, a2, 0x07030602u);
+        x_qs[(base_row + 0) * sram_stride + col_off] = (int) __builtin_amdgcn_perm(t2, t0, 0x05040100u);
+        x_qs[(base_row + 2) * sram_stride + col_off] = (int) __builtin_amdgcn_perm(t2, t0, 0x07060302u);
+        x_qs[(base_row + 4) * sram_stride + col_off] = (int) __builtin_amdgcn_perm(t3, t1, 0x05040100u);
+        x_qs[(base_row + 6) * sram_stride + col_off] = (int) __builtin_amdgcn_perm(t3, t1, 0x07060302u);
+    };
+#pragma unroll
+    for (int idx = tid; idx < 64 * n_grps; idx += nthreads) {
+        const int grp = idx % n_grps;
+        const int tmp = idx / n_grps;
+        const int c4  = tmp & 7;
+        const int kbx = tmp >> 3;
+        const uint8_t * q_ptr = expert_base + (size_t)(kb0_local + kbx) * 13056ULL + 768
+                              + (size_t)(c4 * 4) * 384ULL + (size_t)(row0 / 16 + grp) * 8ULL;
+        const uint2 q0 = *(const uint2 *)(q_ptr + 0 * 384);
+        const uint2 q1 = *(const uint2 *)(q_ptr + 1 * 384);
+        const uint2 q2 = *(const uint2 *)(q_ptr + 2 * 384);
+        const uint2 q3 = *(const uint2 *)(q_ptr + 3 * 384);
+        const int col_off = kbx * 8 + c4;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int2 v0 = get_int_from_table_16((int)(h ? q0.y : q0.x), kvalues_mxfp4);
+            const int2 v1 = get_int_from_table_16((int)(h ? q1.y : q1.x), kvalues_mxfp4);
+            const int2 v2 = get_int_from_table_16((int)(h ? q2.y : q2.x), kvalues_mxfp4);
+            const int2 v3 = get_int_from_table_16((int)(h ? q3.y : q3.x), kvalues_mxfp4);
+            const int br = grp * 16 + h * 8;
+            transpose4x4((uint32_t)v0.x, (uint32_t)v1.x, (uint32_t)v2.x, (uint32_t)v3.x, br + 0, col_off);
+            transpose4x4((uint32_t)v0.y, (uint32_t)v1.y, (uint32_t)v2.y, (uint32_t)v3.y, br + 1, col_off);
+        }
+    }
+
+#pragma unroll
+    for (int idx = tid; idx < 8 * I; idx += nthreads) {
+        const int i   = idx % I;
+        const int kbx = idx / I;
+        const uint8_t e = *(expert_base + (size_t)(kb0_local + kbx) * 13056ULL + row0 + i);
+        x_df[i * sram_stride + kbx] = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+    }
+}
+#endif // defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_fp4(
+'''),
     ],
     os.path.join(tree, "ggml", "src", "ggml-cuda", "mmq.cu"): [
+        ('''#include <cstdint>
+
+''',
+         '''#include "nemo-w2-km.cuh"
+
+#include <cstdint>
+
+''',
+        ),
         ('''#include <cstdint>
 
 ''',
@@ -1956,7 +2038,7 @@ void ggml_cuda_mul_mat_q(
 '''),
         ('''        ne12, J_best};
 ''',
-         '''        ne12, J_best, relu_sqr != nullptr};
+         '''        ne12, J_best, relu_sqr != nullptr, ggml_cuda_nemo_w2_km_is_repacked(src0)};
 '''),
         ('''
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
@@ -1993,9 +2075,17 @@ void ggml_cuda_mul_mat_q(
         if (min_width == 16) {
             up_tile(mxfp4_up_pack<true>);
         }
-        down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8>);
-        if (min_width == 16) {
-            down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8, true>);
+        const bool down_km = ggml_cuda_nemo_w2_km_is_repacked(down->src[0]);
+        if (down_km) {
+            down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8, false, true>);
+            if (min_width == 16) {
+                down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8, true, true>);
+            }
+        } else {
+            down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8>);
+            if (min_width == 16) {
+                down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8, true>);
+            }
         }
         return;
     }
@@ -2050,7 +2140,19 @@ template<ggml_type type, int J, bool fallback, ggml_prec prec_src1, glim_store m
 '''),
         ('''template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1>
 ''',
-         '''template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, int load_J = J, glim_store mode = glim_store::plain>
+         '''template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, int load_J = J, glim_store mode = glim_store::plain, bool x_km = false>
+'''),
+        ('''        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+''',
+         '''        if constexpr (x_km && type == GGML_TYPE_MXFP4 && !fallback && prec_src1 == GGML_PREC_Q8) {
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+            ggml_cuda_mmq_load_tiles_mxfp4_km<load_J, fallback>(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+#else
+            NO_DEVICE_CODE;
+#endif
+        } else {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        }
 '''),
         ('''        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
 ''',
@@ -2175,27 +2277,27 @@ static int mxfp4_tail_width() {
 
 #if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
 // Separate code objects keep the four dot loops from spilling registers in the long K product.
-template <bool short_tiles>
+template <bool short_tiles, bool x_km = false>
 static __device__ __forceinline__ void mxfp4_tile_64(
         const char * x, int offset, const int * y, const int * ids, float * dst, int stride_x, int routes,
         int stride_dst, int live, int blocks, bool relu_sqr, int min_width) {
     if (short_tiles && live <= 16) {
-        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 16, false, false, GGML_PREC_Q8, 64>(
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 16, false, false, GGML_PREC_Q8, 64, glim_store::plain, x_km>(
                 x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
     } else if (short_tiles) {
-        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 32, false, false, GGML_PREC_Q8, 64>(
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 32, false, false, GGML_PREC_Q8, 64, glim_store::plain, x_km>(
                 x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
     } else if (min_width <= 48 && live <= 48) {
-        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 48, false, false, GGML_PREC_Q8>(
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 48, false, false, GGML_PREC_Q8, 48, glim_store::plain, x_km>(
                 x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
     } else {
-        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 64, false, false, GGML_PREC_Q8>(
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 64, false, false, GGML_PREC_Q8, 64, glim_store::plain, x_km>(
                 x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
     }
 }
 #endif
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool short_tiles = false>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool short_tiles = false, bool x_km = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q_routed_compact(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -2255,14 +2357,14 @@ static __global__ void mul_mat_q_routed_compact(
         if constexpr (type == GGML_TYPE_MXFP4 && J == 64 && !fallback && prec_src1 == GGML_PREC_Q8) {
             static_assert(ggml_cuda_mmq_get_I(type, 48, false, prec_src1) == I);
             static_assert(ggml_cuda_mmq_get_nthreads(type, 48, false, prec_src1) == nwarps*warp_size);
-            mxfp4_tile_64<short_tiles>(x, offset_x, y + offset_y, ids_dst_shared, dst + it*I, stride_row_x,
+            mxfp4_tile_64<short_tiles, x_km>(x, offset_x, y + offset_y, ids_dst_shared, dst + it*I, stride_row_x,
                     ncols_y, stride_col_dst, min(64, tile_y_max_j + 1), blocks_per_ne00.z, relu_sqr, min_width);
             continue;
         }
 #else
         GGML_UNUSED(min_width);
 #endif
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, J, glim_store::plain, x_km>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + it * I, nullptr, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, relu_sqr);
@@ -2285,6 +2387,7 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1)/2, 1)
 ''',
          '''    int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     bool relu_sqr = false;
+    bool x_km = false;
 };
 
 static uint64_t fork_compact_calls[129] = {};
@@ -2357,6 +2460,17 @@ static int fork_compact_j(int64_t ncols_dst, int64_t nchannels_y) {
                  blocks_per_ne00_fd, args.nrows_x, args.stride_row_x, args.ncols_y, args.nrows_dst,
                  channel_ratio_fd, args.stride_channel_x, sample_ratio_fd, args.stride_sample_x);
         };
+        if constexpr (type == GGML_TYPE_MXFP4 && !fallback && prec_src1 == GGML_PREC_Q8) {
+            if (args.x_km) {
+                launch(mul_mat_q_routed_compact<type, J, fallback, prec_src1, false, true>);
+                if constexpr (J == 64) {
+                    if (min_width == 16) {
+                        launch(mul_mat_q_routed_compact<type, J, fallback, prec_src1, true, true>);
+                    }
+                }
+                return;
+            }
+        }
         launch(mul_mat_q_routed_compact<type, J, fallback, prec_src1>);
         if constexpr (type == GGML_TYPE_MXFP4 && J == 64 && !fallback && prec_src1 == GGML_PREC_Q8) {
             if (min_width == 16) {
@@ -2365,6 +2479,7 @@ static int fork_compact_j(int64_t ncols_dst, int64_t nchannels_y) {
         }
         return;
     }
+    GGML_ASSERT(!args.x_km);
 
 '''),
         ('''        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);

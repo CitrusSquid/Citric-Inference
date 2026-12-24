@@ -5774,6 +5774,10 @@ void llama_model::build_decode_twins() {
     // Q6_K twins slowed drafting and reduced acceptance. Opt back in with STRIX_DRAFT_TRUNK_Q6K=1.
     const char * e_drft_trunk = getenv("STRIX_DRAFT_TRUNK_Q6K");
     const bool draft_trunk_twins = !is_draft || (e_drft_trunk != nullptr && atoi(e_drft_trunk) != 0);
+    const char * e_q4hs = getenv("STRIX_HEAD_SCREEN_Q4");
+    const bool q4hs_skip_q6k = (arch == LLM_ARCH_NEMOCHONK) && !is_draft &&
+                               (this->output != nullptr && (this->output->type == GGML_TYPE_Q8_0 || this->output->type == GGML_TYPE_BF16)) &&
+                               (e_q4hs == nullptr || atoi(e_q4hs) != 0);
     if (draft_trunk_twins && (q8_on || bf16_on || exp_on)) {
         for (const auto & [name, t] : tensors_by_name) {
             if (t == nullptr || name == "token_embd.weight") {
@@ -5783,6 +5787,10 @@ void llama_model::build_decode_twins() {
             if (draft_on && is_draft && t == this->output) {
                 continue;
             }
+            // Skip target output.weight Q6_K twin when exact Q4_G32 Cauchy-Schwarz screen handles it natively.
+            if (q4hs_skip_q6k && t == this->output) {
+                continue;
+            }
             if ((q8_on && t->type == GGML_TYPE_Q8_0) || (bf16_on && t->type == GGML_TYPE_BF16) ||
                 (exp_on && t->type == GGML_TYPE_Q8_0 && t->ne[2] > 1 && t->ne[3] == 1)) {
                 consider(name, t, GGML_TYPE_Q6_K);
@@ -5790,10 +5798,14 @@ void llama_model::build_decode_twins() {
         }
     }
     if (this->output != nullptr) {
-        if (draft_on && is_draft && (this->output->type == GGML_TYPE_Q8_0 || this->output->type == GGML_TYPE_BF16)) {
+        const char * e_q1s = getenv("STRIX_DRAFT_HEAD_Q1S");
+        const bool q1s_skip_iq4xs = (arch == LLM_ARCH_NEMOCHONK) && is_draft &&
+                                    (this->output->type == GGML_TYPE_Q8_0) &&
+                                    (e_q1s == nullptr || atoi(e_q1s) != 0);
+        if (draft_on && is_draft && !q1s_skip_iq4xs && (this->output->type == GGML_TYPE_Q8_0 || this->output->type == GGML_TYPE_BF16)) {
             consider("output.weight", this->output, GGML_TYPE_IQ4_XS);
-        } else {
-            if (out_on && ((q8_on && this->output->type == GGML_TYPE_Q8_0) || (bf16_on && this->output->type == GGML_TYPE_BF16))) {
+        } else if (!q1s_skip_iq4xs) {
+            if (out_on && !q4hs_skip_q6k && ((q8_on && this->output->type == GGML_TYPE_Q8_0) || (bf16_on && this->output->type == GGML_TYPE_BF16))) {
                 consider("output.weight", this->output, GGML_TYPE_Q6_K);
             }
             if (draft_on && has_builtin_mtp && (this->output->type == GGML_TYPE_Q8_0 || this->output->type == GGML_TYPE_BF16)) {

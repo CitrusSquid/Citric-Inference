@@ -1,4 +1,5 @@
 #include "mmb.cuh"
+#include "nemo-w2-km.cuh"
 #include "unary.cuh"
 #include <unordered_map>
 #include <map>
@@ -109,6 +110,64 @@ __device__ __forceinline__ void mmb_dq_row36_q4_0(const uint4 w0, const uint4 w1
             out[8 + 2*w] = mmb_pack2(c[0], c[1]); out[8 + 2*w + 1] = mmb_pack2(c[2], c[3]);
         }
     }
+}
+
+// dequantize one weight row's two consecutive MXFP4 blocks (34 bytes: e0 qs0[16] e1 qs1[16]) into 64 bf16 in LDS.
+// Exact E8M0 power-of-two scale (half to match kvalues_mxfp4 = 2 * E2M1) and v_perm_b32 LUT.
+__device__ __forceinline__ float mmb_e8m0_half(uint8_t x) {
+    const uint32_t bits = (x < 2) ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ void mmb_dq_row34_mxfp4(const uint4 w0, const uint4 w1, const uint32_t w2, uint32_t * arow) {
+    const uint32_t ws[9] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2};
+    const float d0 = mmb_e8m0_half((uint8_t)(ws[0] & 0xFFu));
+    const float d1 = mmb_e8m0_half((uint8_t)((ws[4] >> 8) & 0xFFu));
+    const uint32_t q0[4] = {
+        (ws[0] >> 8) | (ws[1] << 24),
+        (ws[1] >> 8) | (ws[2] << 24),
+        (ws[2] >> 8) | (ws[3] << 24),
+        (ws[3] >> 8) | (ws[4] << 24),
+    };
+    const uint32_t q1[4] = {
+        (ws[4] >> 16) | (ws[5] << 16),
+        (ws[5] >> 16) | (ws[6] << 16),
+        (ws[6] >> 16) | (ws[7] << 16),
+        (ws[7] >> 16) | (ws[8] << 16),
+    };
+    const uint32_t L0 = 0x03020100u, L1 = 0x0c080604u;
+#pragma unroll
+    for (int blk = 0; blk < 2; ++blk) {
+        const float d = blk ? d1 : d0;
+        const uint32_t * q = blk ? q1 : q0;
+        uint32_t * out = arow + blk * 16;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t v = q[w];
+            const uint32_t n0 = v & 0x0F0F0F0Fu;
+            const uint32_t n1 = (v >> 4) & 0x0F0F0F0Fu;
+            const uint32_t m0 = __builtin_amdgcn_perm(L1, L0, n0 & 0x07070707u);
+            const uint32_t m1 = __builtin_amdgcn_perm(L1, L0, n1 & 0x07070707u);
+            float a[4], c[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float av = (float)((m0 >> (8 * k)) & 0xFFu) * d;
+                const float cv = (float)((m1 >> (8 * k)) & 0xFFu) * d;
+                a[k] = __uint_as_float(__float_as_uint(av) ^ (((n0 >> (8 * k + 3)) & 1u) << 31));
+                c[k] = __uint_as_float(__float_as_uint(cv) ^ (((n1 >> (8 * k + 3)) & 1u) << 31));
+            }
+            out[2 * w]         = mmb_pack2(a[0], a[1]);
+            out[2 * w + 1]     = mmb_pack2(a[2], a[3]);
+            out[8 + 2 * w]     = mmb_pack2(c[0], c[1]);
+            out[8 + 2 * w + 1] = mmb_pack2(c[2], c[3]);
+        }
+    }
+}
+
+__device__ __forceinline__ float mmb_nemo_act(float v) {
+    if (v <= 0.0f) return 0.0f;
+    const float c = 16.0f * tanhf(v * (1.0f / 16.0f));
+    return c * c;
 }
 
 // dequantize one weight row's two consecutive Q8_0 blocks (68 bytes: d0 qs0[32] d1 qs1[32]) into 64 bf16 in LDS
@@ -255,7 +314,7 @@ __device__ __forceinline__ void mmb_dq_row_iq3s(const uint8_t * __restrict__ p, 
     }
 }
 
-template <typename DRowFn>
+template <typename DRowFn, bool NEMO_ACT = false>
 __device__ __forceinline__ void mmb_store_tile(const v8f & acc, float * __restrict__ stg, float * __restrict__ D, uint16_t * __restrict__ Dh,
         const bool store_f32, const int M, DRowFn drow, const int n_base, const int m_base, const int lane) {
     const int cm = lane & 15, cn = lane >> 4;
@@ -265,7 +324,11 @@ __device__ __forceinline__ void mmb_store_tile(const v8f & acc, float * __restri
     const int n = lane >> 1, half = lane & 1;
     const int dr = drow(n_base + n);
     if (dr >= 0) {
-        const float4 v0 = *(const float4 *)(stg + n * 16 + half * 8), v1 = *(const float4 *)(stg + n * 16 + half * 8 + 4);
+        float4 v0 = *(const float4 *)(stg + n * 16 + half * 8), v1 = *(const float4 *)(stg + n * 16 + half * 8 + 4);
+        if constexpr (NEMO_ACT) {
+            v0.x = mmb_nemo_act(v0.x); v0.y = mmb_nemo_act(v0.y); v0.z = mmb_nemo_act(v0.z); v0.w = mmb_nemo_act(v0.w);
+            v1.x = mmb_nemo_act(v1.x); v1.y = mmb_nemo_act(v1.y); v1.z = mmb_nemo_act(v1.z); v1.w = mmb_nemo_act(v1.w);
+        }
         const size_t base = (size_t)dr * M + m_base + half * 8;
         const bool full = m_base + 16 <= M;
         if (store_f32) {
@@ -286,7 +349,7 @@ __device__ __forceinline__ void mmb_store_tile(const v8f & acc, float * __restri
 // strixllama: PF - steps of weights and activations in flight in registers: 1 (the next step, loaded while this one
 // computes) or 2 (the next two; a step's loads then get a whole step's compute more to land, for the routed experts of
 // a prefill's few rows an expert, where a step's WMMAs are over before its loads return)
-template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, int PF = 1, typename XRowFn, typename DRowFn>
+template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, int PF = 1, bool NEMO_ACT = false, typename XRowFn, typename DRowFn>
 __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase, const size_t wrow_bytes, const int a_rows,
         const uint16_t * __restrict__ Xh, const int K, XRowFn xrow, float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32, const int M, DRowFn drow, const int m0,
         const int n_cols, uint16_t * As, uint16_t * Bs, const int ldx = 0) {
@@ -319,6 +382,8 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
                     memcpy(&r.a0[i], p, 16); memcpy(&r.a1[i], p + 16, 16); memcpy(&r.a3[i], p + 32, 8); }
                 else if constexpr (WTYPE == 7) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 44;
                     memcpy(&r.a0[i], p, 16); memcpy(&r.a1[i], p + 16, 16); memcpy(&r.a3[i], p + 32, 12); }
+                else if constexpr (WTYPE == 8) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 34;
+                    memcpy(&r.a0[i], p, 16); memcpy(&r.a1[i], p + 16, 16); r.a2[i] = 0; memcpy(&r.a2[i], p + 32, 2); }
                 else { const uint4 * p = (const uint4 *)(Wbase + (size_t)row * wrow_bytes + (size_t)ks * 128);
                     r.a0[i] = p[0]; r.a1[i] = p[1]; r.a3[i] = p[2]; r.a4[i] = p[3]; r.a5[i] = p[4]; r.a6[i] = p[5]; r.a7[i] = p[6]; r.a8[i] = p[7]; }
             } else { r.a0[i] = make_uint4(0,0,0,0); r.a1[i] = make_uint4(0,0,0,0); r.a3[i] = make_uint4(0,0,0,0); r.a4[i] = make_uint4(0,0,0,0); r.a5[i] = r.a6[i] = r.a7[i] = r.a8[i] = make_uint4(0,0,0,0); r.a2[i] = 0; }
@@ -338,6 +403,7 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
             else if constexpr (WTYPE == 4) mmb_dq_row48(r.a0[i], r.a1[i], r.a3[i], (uint32_t *)(As + row * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 6) mmb_dq_row40_q4_1(r.a0[i], r.a1[i], r.a3[i], (uint32_t *)(As + row * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 7) mmb_dq_row44_q5_0(r.a0[i], r.a1[i], r.a3[i], (uint32_t *)(As + row * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 8) mmb_dq_row34_mxfp4(r.a0[i], r.a1[i], r.a2[i], (uint32_t *)(As + row * MMB_LDS_STRIDE));
             else { uint4 * d = (uint4 *)(As + row * MMB_LDS_STRIDE); d[0] = r.a0[i]; d[1] = r.a1[i]; d[2] = r.a3[i]; d[3] = r.a4[i]; d[4] = r.a5[i]; d[5] = r.a6[i]; d[6] = r.a7[i]; d[7] = r.a8[i]; } } }
 #pragma unroll
         for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; *(uint4 *)(Bs + (c >> 3) * MMB_LDS_STRIDE + (c & 7) * 8) = r.bst[i]; }
@@ -412,14 +478,14 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
         const int ml = wm * WTM + i * 16; const bool ok = ml < a_rows;
 #pragma unroll
         for (int j = 0; j < TN; ++j) {
-            if (ok && jact[j]) mmb_store_tile(acc[i][j], stg, D, Dh, store_f32, M, drow, wn * WTN + j * 16, m0 + ml, lane);
+            if (ok && jact[j]) mmb_store_tile<DRowFn, NEMO_ACT>(acc[i][j], stg, D, Dh, store_f32, M, drow, wn * WTN + j * 16, m0 + ml, lane);
             else { __syncthreads(); __syncthreads(); }
         }
     }
 }
 
 static constexpr __device__ __host__ size_t mmb_block_bytes(int WTYPE) {
-    return WTYPE == 2 ? 64 : WTYPE == 1 ? 34 : WTYPE == 4 ? 24 : WTYPE == 6 ? 20 : WTYPE == 7 ? 22 : 18;
+    return WTYPE == 2 ? 64 : WTYPE == 1 ? 34 : WTYPE == 4 ? 24 : WTYPE == 6 ? 20 : WTYPE == 7 ? 22 : (WTYPE == 8 || WTYPE == 9) ? 17 : 18;
 }
 
 template <int BM, int BN, int WTM, int WTN, int WTYPE>
@@ -744,7 +810,7 @@ hc_gate_mix_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__
     }
 }
 
-template <int BM, int BN, int WTM, int WTN, int WTYPE = 0, int PF = 1>
+template <int BM, int BN, int WTM, int WTN, int WTYPE = 0, int PF = 1, bool NEMO_ACT = false>
 __global__ void __launch_bounds__(MMB_NT, 2)
 mmb_routed_kernel(const uint8_t * __restrict__ W, const size_t expert_bytes, const uint16_t * __restrict__ Xh, float * __restrict__ D,
         uint16_t * __restrict__ Dh, const bool store_f32,
@@ -758,7 +824,7 @@ mmb_routed_kernel(const uint8_t * __restrict__ W, const size_t expert_bytes, con
     const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
     const int m0 = blockIdx.x * BM;
     const size_t wrow_bytes = (size_t)(K / 32) * mmb_block_bytes(WTYPE);
-    mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, true, PF>(W + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
+    mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, true, PF, NEMO_ACT>(W + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
         [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, As, Bs);
 }
 
@@ -2069,17 +2135,29 @@ static bool mmb_q8_enabled() {
     return e;
 }
 
+static bool mmb_mxfp4_enabled() {
+    static const bool e = getenv("STRIX_MMB_MXFP4") && atoi(getenv("STRIX_MMB_MXFP4")) != 0;
+    return e;
+}
+
+static int64_t mmb_mxfp4_min_t() {
+    static const int64_t v = getenv("STRIX_MMB_MXFP4_MIN_T") ? atoll(getenv("STRIX_MMB_MXFP4_MIN_T")) : 32;
+    return v;
+}
+
 bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, bool allow_iq3s) {
     if (!mmb_enabled()) return false;
-    const bool iq3s = allow_iq3s && mmb_iq3s_enabled() && src0->type == GGML_TYPE_IQ3_S;
-    const bool q4k  = allow_iq3s && mmb_kq_enabled() && src0->type == GGML_TYPE_Q4_K;
-    const bool q51  = mmb_kq_enabled() && src0->type == GGML_TYPE_Q5_1;
-    const bool q80  = mmb_q8_enabled() && src0->type == GGML_TYPE_Q8_0;
-    const bool q40  = mmb_q40_enabled() && src0->type == GGML_TYPE_Q4_0;
-    const bool q41  = mmb_extra_q_enabled() && src0->type == GGML_TYPE_Q4_1;
-    const bool q50  = mmb_extra_q_enabled() && src0->type == GGML_TYPE_Q5_0;
-    const bool iq4x = allow_iq3s && mmb_q8_enabled() && src0->type == GGML_TYPE_IQ4_XS;   // through the fused GLU only
-    if ((src0->type != GGML_TYPE_IQ4_NL && !iq3s && !q4k && !q51 && !q80 && !q40 && !q41 && !q50 && !iq4x) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+    if (ggml_cuda_nemo_w2_km_is_repacked(src0)) return false;
+    const bool iq3s  = allow_iq3s && mmb_iq3s_enabled() && src0->type == GGML_TYPE_IQ3_S;
+    const bool q4k   = allow_iq3s && mmb_kq_enabled() && src0->type == GGML_TYPE_Q4_K;
+    const bool q51   = mmb_kq_enabled() && src0->type == GGML_TYPE_Q5_1;
+    const bool q80   = mmb_q8_enabled() && src0->type == GGML_TYPE_Q8_0;
+    const bool q40   = mmb_q40_enabled() && src0->type == GGML_TYPE_Q4_0;
+    const bool q41   = mmb_extra_q_enabled() && src0->type == GGML_TYPE_Q4_1;
+    const bool q50   = mmb_extra_q_enabled() && src0->type == GGML_TYPE_Q5_0;
+    const bool iq4x  = allow_iq3s && mmb_q8_enabled() && src0->type == GGML_TYPE_IQ4_XS;   // through the fused GLU only
+    const bool mxfp4 = mmb_mxfp4_enabled() && src0->type == GGML_TYPE_MXFP4;
+    if ((src0->type != GGML_TYPE_IQ4_NL && !iq3s && !q4k && !q51 && !q80 && !q40 && !q41 && !q50 && !iq4x && !mxfp4) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
     if (src0->ne[3] != 1 || K % 64 != 0 || E < 1 || E > 1024) return false;
@@ -2090,7 +2168,8 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * 
     if (src1->ne[1] != 1 && src1->ne[1] != n_used) return false;
     if (dst->ne[0] != M || dst->ne[1] != n_used || dst->ne[2] != T || dst->ne[3] != 1) return false;
     if (ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
-    if (T < mmb_min_t() || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
+    const int64_t min_t = mxfp4 ? mmb_mxfp4_min_t() : (int64_t) mmb_min_t();
+    if (T < min_t || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
     return true;
 }
 
@@ -2325,7 +2404,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return true;
 }
 
-void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, bool nemo_act) {
     cudaStream_t stream = ctx.stream();
     const int K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
     const int ne11 = (int) src1->ne[1], T = (int) src1->ne[2], n_used = (int) ids->ne[0];
@@ -2346,7 +2425,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     constexpr int BN_SMALL = 32, THRESH = 128;
     const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data; const size_t eb = (size_t) src0->nb[2];
-    uint16_t * Dh = (mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
+    uint16_t * Dh = (!nemo_act && mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
     const bool store_f32 = Dh == nullptr;
     if (Dh) { static unsigned hits = 0; if (hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
     if (mmb_down_tiles3() && E <= 1024) {
@@ -2357,19 +2436,23 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
         mmb_build_desc3<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_mid.get(), desc_small.get(), E, nbig_max, nmid_max, nsmall_max, BN, BN_MID, BN_SMALL);
         dim3 gbig((M + 127) / 128, nbig_max), gmid((M + 127) / 128, nmid_max), gsmall((M + 127) / 128, nsmall_max);
-        auto launch3 = [&](auto wt, auto pf) {
+        auto launch3 = [&](auto wt, auto pf, auto act) {
             constexpr int WT = decltype(wt)::value, PFV = decltype(pf)::value;
-            mmb_routed_kernel<128, BN, 32, 64, WT, PFV><<<gbig, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), M, K);
-            mmb_routed_kernel<128, BN_MID, 32, 32, WT, PFV><<<gmid, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_mid.get(), M, K);
-            mmb_routed_kernel<128, BN_SMALL, 32, 16, WT, PFV><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_small.get(), M, K);
+            constexpr bool ACT = decltype(act)::value;
+            mmb_routed_kernel<128, BN, 32, 64, WT, PFV, ACT><<<gbig, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), M, K);
+            mmb_routed_kernel<128, BN_MID, 32, 32, WT, PFV, ACT><<<gmid, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_mid.get(), M, K);
+            mmb_routed_kernel<128, BN_SMALL, 32, 16, WT, PFV, ACT><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_small.get(), M, K);
         };
-        using I0 = std::integral_constant<int, 0>; using I1 = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>; using I4 = std::integral_constant<int, 4>; using I5 = std::integral_constant<int, 5>; using I6 = std::integral_constant<int, 6>; using I7 = std::integral_constant<int, 7>;
-        if (src0->type == GGML_TYPE_Q5_1)      launch3(I4{}, I1{});
-        else if (src0->type == GGML_TYPE_Q8_0) launch3(I1{}, I1{});
-        else if (src0->type == GGML_TYPE_Q4_0) launch3(I5{}, I1{});
-        else if (src0->type == GGML_TYPE_Q4_1) launch3(I6{}, I1{});
-        else if (src0->type == GGML_TYPE_Q5_0) launch3(I7{}, I1{});
-        else                                   launch3(I0{}, I1{});
+        using I0 = std::integral_constant<int, 0>; using I1 = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>; using I4 = std::integral_constant<int, 4>; using I5 = std::integral_constant<int, 5>; using I6 = std::integral_constant<int, 6>; using I7 = std::integral_constant<int, 7>; using I8 = std::integral_constant<int, 8>;
+        if (src0->type == GGML_TYPE_MXFP4) {
+            if (nemo_act) launch3(I8{}, I1{}, std::true_type{});
+            else          launch3(I8{}, I1{}, std::false_type{});
+        } else if (src0->type == GGML_TYPE_Q5_1) launch3(I4{}, I1{}, std::false_type{});
+        else if (src0->type == GGML_TYPE_Q8_0)   launch3(I1{}, I1{}, std::false_type{});
+        else if (src0->type == GGML_TYPE_Q4_0)   launch3(I5{}, I1{}, std::false_type{});
+        else if (src0->type == GGML_TYPE_Q4_1)   launch3(I6{}, I1{}, std::false_type{});
+        else if (src0->type == GGML_TYPE_Q5_0)   launch3(I7{}, I1{}, std::false_type{});
+        else                                     launch3(I0{}, I1{}, std::false_type{});
         GGML_UNUSED(I2{});
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -2380,7 +2463,15 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
     mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 127) / 128, nsmall_max);
-    if (src0->type == GGML_TYPE_Q8_0) {
+    if (src0->type == GGML_TYPE_MXFP4) {
+        if (nemo_act) {
+            mmb_routed_kernel<128, BN, 32, 64, 8, 1, true><<<gbig, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), M, K);
+            mmb_routed_kernel<128, BN_SMALL, 32, 16, 8, 1, true><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_small.get(), M, K);
+        } else {
+            mmb_routed_kernel<128, BN, 32, 64, 8><<<gbig, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), M, K);
+            mmb_routed_kernel<128, BN_SMALL, 32, 16, 8><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_small.get(), M, K);
+        }
+    } else if (src0->type == GGML_TYPE_Q8_0) {
         mmb_routed_kernel<128, BN, 32, 64, 1><<<gbig, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), M, K);
         mmb_routed_kernel<128, BN_SMALL, 32, 16, 1><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_small.get(), M, K);
     } else if (src0->type == GGML_TYPE_Q4_0) {

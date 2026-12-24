@@ -40,6 +40,9 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/qsa.cuh"
+#include "ggml-cuda/q1s-head.cuh"
+#include "ggml-cuda/head-screen-q4.cuh"
+#include "ggml-cuda/nemo-w2-km.cuh"
 #include "ggml-cuda/mul-mat-had.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -848,6 +851,9 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_nemo_w2_km_release_buffer(ctx->dev_ptr, buffer->size);
+    ggml_cuda_q1s_head_release_buffer(ctx->dev_ptr, buffer->size);
+    ggml_cuda_head_screen_q4_release_buffer(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -2404,6 +2410,15 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    if (ggml_get_op_params_i32(dst, 2) == GGML_CUDA_Q1S_HEAD_MAGIC &&
+            ggml_cuda_mul_mat_q1s_head(ctx, src0, src1, dst)) {
+        return;
+    }
+    if (ggml_get_op_params_i32(dst, 2) == GGML_CUDA_HEAD_SCREEN_Q4_MAGIC &&
+            ggml_cuda_mul_mat_head_screen_q4(ctx, src0, src1, dst)) {
+        return;
+    }
+
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
@@ -2667,6 +2682,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (ggml_cuda_nemo_w2_km_is_repacked(src0) && ne2 <= 16) {
+        if (ggml_cuda_nemo_w2_km_decode(ctx, src0, src1, ids, dst)) {
+            return;
+        }
+    }
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -7199,18 +7220,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4 && node->ne[0] == 4096 &&
             node->ne[2] > 16 && node->ne[2] <= 32768 && node->ne[1] == 10 && node->ne[3] == 1) {
-        static const bool enabled = (!getenv("NEMO_MMQ_ACT") || atoi(getenv("NEMO_MMQ_ACT")) != 0) &&
-                (!getenv("NEMO_FFN_FUSE") || atoi(getenv("NEMO_FFN_FUSE")) != 0);
         const auto * w = node->src[0];
         const auto * x = node->src[1];
         const auto * ids = node->src[2];
-        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         const int last = i + 5;
-        if (enabled && ids && ids->ne[0] == 10 && x->ne[2] == node->ne[2] && x->type == GGML_TYPE_F32 &&
+        const bool nemo_act_pat =
+                ids && ids->ne[0] == 10 && x->ne[2] == node->ne[2] && x->type == GGML_TYPE_F32 &&
                 node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && w->ne[0] == 768 && w->ne[1] == 4096 &&
-                fork_compact_shape(w->type, false, cc, true, w->ne[2], w->ne[2], w->ne[3], x->ne[3],
-                        x->ne[2], x->ne[2]*10, w->ne[0], w->ne[1]) &&
-                ggml_cuda_should_use_mmq(w->type, cc, x->ne[2], w->ne[2]) &&
                 ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
                 ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_TANH &&
                 ggml_get_unary_op(cgraph->nodes[i + 4]) == GGML_UNARY_OP_RELU &&
@@ -7219,7 +7235,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f &&
                 ggml_get_op_params_f32(cgraph->nodes[i + 3], 1) == 0.0f &&
                 cgraph->nodes[last]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[last]) &&
-                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, &last, 1)) {
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, &last, 1);
+        static const bool mmb_act_enabled = (!getenv("NEMO_MMB_ACT") || atoi(getenv("NEMO_MMB_ACT")) != 0) &&
+                (!getenv("NEMO_FFN_FUSE") || atoi(getenv("NEMO_FFN_FUSE")) != 0);
+        if (nemo_act_pat && mmb_act_enabled && ggml_cuda_mmb_supported_mmid(w, x, ids, node)) {
+            static const int logged = fprintf(stderr, "NEMO_MMB_ACT mxfp4 wmma rows=%lld\n", (long long) node->ne[2]);
+            GGML_UNUSED(logged);
+            ggml_cuda_mul_mat_id_mmb(*cuda_ctx, w, x, ids, cgraph->nodes[last], /*nemo_act=*/true);
+            return 5;
+        }
+        static const bool enabled = (!getenv("NEMO_MMQ_ACT") || atoi(getenv("NEMO_MMQ_ACT")) != 0) &&
+                (!getenv("NEMO_FFN_FUSE") || atoi(getenv("NEMO_FFN_FUSE")) != 0);
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (enabled && nemo_act_pat &&
+                fork_compact_shape(w->type, false, cc, true, w->ne[2], w->ne[2], w->ne[3], x->ne[3],
+                        x->ne[2], x->ne[2]*10, w->ne[0], w->ne[1]) &&
+                ggml_cuda_should_use_mmq(w->type, cc, x->ne[2], w->ne[2])) {
             static const int logged = fprintf(stderr, "NEMO_MMQ_ACT compact activation rows=%lld\n", (long long) node->ne[2]);
             GGML_UNUSED(logged);
 #ifdef GGML_USE_HIP
@@ -8945,6 +8976,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_Q4_0) {
                     ggml_cuda_mmb_shadow_prepare(*cuda_ctx, t->src[0]);
                 }
+            }
+            if (t->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(t, 2) == GGML_CUDA_Q1S_HEAD_MAGIC) {
+                ggml_cuda_q1s_head_prepare(*cuda_ctx, t->src[0]);
+            }
+            if (t->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(t, 2) == GGML_CUDA_HEAD_SCREEN_Q4_MAGIC) {
+                ggml_cuda_head_screen_q4_prepare(*cuda_ctx, t->src[0]);
+            }
+            if (t->op == GGML_OP_MUL_MAT_ID && t->src[0] && t->src[0]->type == GGML_TYPE_MXFP4 &&
+                t->src[0]->op == GGML_OP_NONE && t->src[0]->ne[0] == 4096 && t->src[0]->ne[1] == 768 &&
+                t->src[0]->ne[2] == 512 && t->src[0]->ne[3] == 1) {
+                ggml_cuda_nemo_w2_km_prepare(*cuda_ctx, t->src[0]);
             }
             if (t->op == GGML_OP_MUL_MAT && t->src[0]->type == GGML_TYPE_F32 && t->src[0]->ne[1] <= 64 && t->src[1]->ne[1] > 64) ggml_cuda_mmb_f16w_prepare(*cuda_ctx, t->src[0]);
         }

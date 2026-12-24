@@ -242,12 +242,22 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     cb(hidden, "result_norm", -1);
     res->t_embd = hidden;
     ggml_tensor * out_w = model.output;
-    if (draft && n_tokens <= llama_decode_twin_max_tokens()) {
+    static const bool q1s_draft_on = !getenv("STRIX_DRAFT_HEAD_Q1S") || atoi(getenv("STRIX_DRAFT_HEAD_Q1S")) != 0;
+    const bool use_q1s_draft = draft && n_tokens == 1 && q1s_draft_on && model.output->type == GGML_TYPE_Q8_0;
+    static const bool q4hs_target_on = !getenv("STRIX_HEAD_SCREEN_Q4") || atoi(getenv("STRIX_HEAD_SCREEN_Q4")) != 0;
+    const bool out_q4hs_ok = model.output->type == GGML_TYPE_Q8_0 || model.output->type == GGML_TYPE_BF16;
+    const bool use_q4hs_target = !draft && hidden->ne[1] >= 1 && hidden->ne[1] <= 8 && q4hs_target_on && out_q4hs_ok;
+    if (draft && !use_q1s_draft && n_tokens <= llama_decode_twin_max_tokens()) {
         if (ggml_tensor * dtwin = llama_draft_output_twin(model.output)) {
             out_w = dtwin;
         }
     }
     res->t_logits = build_lora_mm(out_w, hidden);
+    if (use_q1s_draft) {
+        res->t_logits->op_params[2] = 0x51315331; // GGML_CUDA_Q1S_HEAD_MAGIC ('Q1S1')
+    } else if (use_q4hs_target) {
+        res->t_logits->op_params[2] = 0x51344853; // GGML_CUDA_HEAD_SCREEN_Q4_MAGIC ('Q4HS')
+    }
     cb(res->t_logits, "result_output", -1);
     ggml_build_forward_expand(gf, res->t_logits);
 }
