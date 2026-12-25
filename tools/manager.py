@@ -1049,10 +1049,12 @@ def profile(model):
     if family == GLIMMER_FAMILY:
         cfg.update(batch=GLIMMER_BATCH, ubatch=GLIMMER_BATCH)
         if cfg['thinking'] not in GLIMMER_EFFORTS: cfg['thinking'] = 'xhigh'
-    if family in (NEMO_FAMILY, GLIMMER_FAMILY):
+    if family == GLIMMER_FAMILY:
         cfg.update(gpu_layers=NATIVE_LAYERS[model['architecture']], host_experts=False, parallel=1, kv_pool=0,
                    kv='f16', flash_attention='on', ngram_spec=False, prompt_cache_disk=False, trunk_decode_q6k=False)
     if family == NEMO_FAMILY:
+        cfg.update(gpu_layers=NATIVE_LAYERS[model['architecture']], host_experts=False,
+                   kv='f16', flash_attention='on', ngram_spec=False, prompt_cache_disk=False, trunk_decode_q6k=False)
         cfg['thinking'] = {'off':'low', 'medium':'high', 'xhigh':'max'}.get(cfg['thinking'], cfg['thinking'])
         cfg['draft_max'] = min(cfg['draft_max'], 2)
         if builtin_mtp(model):
@@ -1085,8 +1087,10 @@ def validate_profile(raw, model, *, check_fit=True):
     for field in ('mtp', 'ngram_spec', 'qsa', 'trunk_decode_q6k', 'vision', 'prompt_cache_disk', 'host_experts'):
         if type(cfg[field]) is not bool: fail('not_boolean', field=field)
     if model.get('architecture') in NATIVE_LAYERS:
-        if (cfg['host_experts'] or cfg['gpu_layers'] != NATIVE_LAYERS[model['architecture']] or cfg['parallel'] != 1
-                or cfg['kv_pool'] or cfg['kv'] != 'f16' or cfg['flash_attention'] != 'on' or cfg['ngram_spec']
+        glimmer_arch = model.get('architecture') == 'muse-glimmer'
+        if (cfg['host_experts'] or cfg['gpu_layers'] != NATIVE_LAYERS[model['architecture']]
+                or (glimmer_arch and (cfg['parallel'] != 1 or cfg['kv_pool']))
+                or cfg['kv'] != 'f16' or cfg['flash_attention'] != 'on' or cfg['ngram_spec']
                 or cfg['prompt_cache_disk'] or cfg['trunk_decode_q6k']): fail('full_offload')
     # thinking was a switch before it was a level; a profile saved back then still loads
     if type(cfg['thinking']) is bool: cfg['thinking'] = 'high' if cfg['thinking'] else ('low' if family == NEMO_FAMILY else 'off')
@@ -1325,6 +1329,306 @@ def trunk_twin_bytes(paths, skip=()):
             if ttype == GGML_Q8_0 and name not in CPU_TENSORS and not name.startswith(skip) and dims and dims[0] % 256 == 0 and all(d == 1 for d in dims[2:]):
                 n += (dims[0] // 256) * (dims[1] if len(dims) > 1 else 1) * 210
     return n
+
+
+def nemo_twin_bytes(model, meta):
+    """Exact GPU overhead of NemoChonk Tier 1 twins/screens: Q6_K twins for BF16/Q8_0 dense weights
+    (excluding token_embd.weight and output.weight), plus Q4HS target head screen."""
+    q6k = 0
+    q4hs = 0
+    for path in model_shards(model):
+        for name, dims, ttype, _ in gguf_layout(path)['tensors']:
+            if not dims or name == 'token_embd.weight':
+                continue
+            if name == 'output.weight' and len(dims) >= 2 and dims[0] % 32 == 0 and ttype in (GGML_Q8_0, 30):
+                # Q4_G32 (16 B qs + 2 B fp16 scale per 32) + 4 B radius per row + 8.2 MiB scratch (32768 cands * 8)
+                k, n = dims[0], dims[1]
+                q4hs += n * (k // 32) * 18 + n * 4 + (8 << 20)
+                continue
+            # STRIX_BF16_DECODE_Q6K=1 quantizes 2D BF16 (type 30) and Q8_0 (type 8) dense weights to Q6_K (210 B / 256)
+            if ttype in (GGML_Q8_0, 30) and dims[0] % 256 == 0 and len(dims) >= 2 and all(d == 1 for d in dims[2:]):
+                q6k += (dims[0] // 256) * dims[1] * 210
+    return q6k + q4hs
+
+
+def gpu_need_parts(model, cfg, tb):
+    """Return accurate per-component GPU and host-offloaded byte breakdown for any supported model."""
+    meta = metadata(Path(model['path']))
+    arch = meta.get('general.architecture')
+    cpu_offload = sum(v for k, v in tb.items() if k in CPU_TENSORS)
+    model_b = kv_b = mtp_b = vision_b = compute_b = 0.0
+    host_layers = 0
+    moved_experts = 0.0
+    estimated = True
+
+    if arch == 'nemochonk':
+        shape = {key.removeprefix('nemochonk.'): value for key, value in meta.items() if key.startswith('nemochonk.')}
+        appended = appended_blocks(meta, 'nemochonk')
+        trunk = shape['block_count'] - len(appended)
+        heads = shape['attention.head_count_kv']
+        attention = sum(bool(count) for count in heads[:trunk])
+        draft = bool(cfg.get('mtp') and appended)
+        draft_prefixes = tuple(f'blk.{layer}.' for layer in appended)
+        weights = sum(size for name, size in tb.items() if name not in CPU_TENSORS and not name.startswith(draft_prefixes))
+        model_b = weights * 1.01
+        if model.get('quant') == NEMO_PROFILE.get('variant') and trunk == 40:
+            model_b = max(model_b, 50.1 * (1 << 30))
+        model_b += nemo_twin_bytes(model, meta)
+        cells, slots, ubatch = kv_pool_cells(cfg), cfg['parallel'], cfg['ubatch']
+        cells = (cells + 255) // 256 * 256
+        width = shape['attention.key_length'] + shape['attention.value_length']
+        index = 2 * shape['attention.indexer.key_length']
+        kv_b = cells * attention * (width * KV_ELEM_BYTES[cfg['kv']] + index)
+        groups, state, inner = shape['ssm.group_count'], shape['ssm.state_size'], shape['ssm.inner_size']
+        channels = groups * state + 3 * (groups * state + inner)
+        recurrent = (shape['ssm.conv_kernel'] - 1) * channels + groups * state * state
+        rollback = cfg['draft_max'] if (draft or (cfg.get('mtp') and cfg.get('draft'))) else 0
+        kv_b += 4 * slots * (1 + rollback) * (trunk - attention) * recurrent
+        rows = 4 * max(qwen35_token_rows(meta, 'nemochonk'), 3 * channels + 3 * groups * state)
+        mask = 8 if cfg['flash_attention'] == 'on' else 12 + 4 * shape['attention.head_count']
+        compute_b = ubatch * (rows + PROMPT_GROWTH_BYTES_PER_UBATCH_TOKEN + cells * mask)
+        if draft:
+            mtp_b = sum(size for name, size in tb.items() if name.startswith(draft_prefixes)) * 1.01
+            mtp_b += cells * (2 * width + index + DRAFT_MASK_BYTES_PER_CELL) + min(ubatch, draft_ubatch(cells)) * rows
+        elif cfg.get('mtp') and cfg.get('draft') and Path(cfg['draft']).is_file():
+            # External NemoChonk MTP draft uses Q1S_HEAD (K=3072 -> ~97 MiB) instead of IQ4_XS twin (0.40 GiB)
+            mtp_b = Path(cfg['draft']).stat().st_size * 1.01 + 97 * MIB
+            mtp_b += cells * (2 * width + index + DRAFT_MASK_BYTES_PER_CELL) + min(ubatch, draft_ubatch(cells)) * rows
+        projector = mmproj_path(cfg, model) if cfg.get('vision') else None
+        if projector and projector.is_file():
+            vision_b = projector.stat().st_size + VISION_EXTRA
+    elif arch == 'muse-glimmer':
+        cells = (kv_pool_cells(cfg) + 255) // 256 * 256
+        ubatch = GLIMMER_BATCH
+        model_b = sum(size for name, size in tb.items() if name not in CPU_TENSORS) * 1.01
+        kv_b = glimmer_cache(meta, cfg)
+        hidden, ffn = meta['muse-glimmer.embedding_length'], meta['muse-glimmer.feed_forward_length']
+        mask = 4 if cfg['flash_attention'] == 'on' else 4 * meta['muse-glimmer.attention.head_count']
+        compute_b = ubatch * (4 * (8 * hidden + 3 * ffn) + cells * mask)
+        if cfg['mtp'] and cfg.get('draft') and Path(cfg['draft']).is_file():
+            draft = Path(cfg['draft'])
+            header = metadata(draft)
+            layers = header['dflash.block_count']
+            width = header['dflash.attention.head_count_kv'] * (header['dflash.attention.key_length'] + header['dflash.attention.value_length'])
+            window = header['dflash.attention.sliding_window'] * cfg['parallel'] + ubatch
+            mtp_b = draft.stat().st_size * 1.01 + layers * min(cells, (window + 255) // 256 * 256) * width * 2
+            mtp_b += 4 * hidden * len(header['dflash.target_layers']) * cfg['batch']
+        projector = mmproj_path(cfg, model) if cfg.get('vision') else None
+        if projector and projector.is_file():
+            vision_b = projector.stat().st_size + VISION_EXTRA
+    elif arch == 'gemma4' and isinstance(meta.get('gemma4.block_count'), int):
+        model_b = sum(v for k, v in tb.items() if k not in CPU_TENSORS) * 1.01
+        if cfg.get('trunk_decode_q6k'):
+            model_b += trunk_twin_bytes(model_shards(model)) * 1.01
+            if 'output.weight' not in tb and tb.get('token_embd.weight'):
+                model_b += tb['token_embd.weight'] * (210 / 272) * 1.01
+        n_layer = meta['gemma4.block_count']
+        shared = meta.get('gemma4.attention.shared_kv_layers') or 0
+        n_kv_layers = max(0, n_layer - shared)
+        pattern = meta.get('gemma4.attention.sliding_window_pattern')
+        if not isinstance(pattern, list): pattern = [False] * n_layer
+        raw_kvh = meta.get('gemma4.attention.head_count_kv')
+        kvh = list(raw_kvh[:n_layer]) if isinstance(raw_kvh, list) else [raw_kvh or 0] * n_layer
+        if len(kvh) < n_layer: kvh += [0] * (n_layer - len(kvh))
+        kl = meta.get('gemma4.attention.key_length') or 512
+        vl = meta.get('gemma4.attention.value_length') or kl
+        kl_swa = meta.get('gemma4.attention.key_length_swa') or kl
+        vl_swa = meta.get('gemma4.attention.value_length_swa') or kl_swa
+        window = meta.get('gemma4.attention.sliding_window') or 1024
+        cells, slots, ub = kv_pool_cells(cfg), cfg.get('parallel', 1), cfg['ubatch']
+        elem = KV_ELEM_BYTES.get(cfg['kv'], 2.0)
+        for i in range(n_kv_layers):
+            n, dim = (min(cells, slots * window + ub), kl_swa + vl_swa) if (i < len(pattern) and pattern[i]) else (cells, kl + vl)
+            kv_b += n * kvh[i] * dim * elem
+        biggest = lambda key: max(meta.get(f'gemma4.{key}') or [0]) if isinstance(meta.get(f'gemma4.{key}'), list) else (meta.get(f'gemma4.{key}') or 0)
+        n_embd, n_head = biggest('embedding_length'), biggest('attention.head_count')
+        ffn_rows = max(biggest('feed_forward_length'), biggest('expert_used_count') * biggest('expert_feed_forward_length'))
+        mask = 2 if cfg.get('flash_attention', 'on') != 'off' else 4 + 4 * n_head
+        compute_b = ub * (n_embd * GENERIC_EMBD_ROWS + ffn_rows * GENERIC_FFN_ROWS) * 4 + cells * ub * mask
+        if cfg.get('mtp') and cfg.get('draft') and Path(cfg['draft']).is_file():
+            mtp_b = Path(cfg['draft']).stat().st_size * 1.05 + 128 * MIB
+        if cfg.get('vision'):
+            mm = mmproj_path(cfg, model)
+            if mm and mm.is_file(): vision_b = mm.stat().st_size + VISION_EXTRA
+    elif arch in DRAFT_FILE_ARCHS:
+        nextn = appended_blocks(meta, arch)
+        builtin = bool(cfg.get('mtp')) and bool(nextn)
+        block = lambda name: int(name.split('.')[1]) if re.match(r'blk\.\d+\.', name) else -1
+        weights = sum(v for k, v in tb.items() if k not in CPU_TENSORS and (builtin or block(k) not in nextn))
+        draft = 0.0
+        if cfg.get('mtp') and not nextn and cfg.get('draft') and Path(cfg['draft']).is_file():
+            draft = sum(v for k, v in tensor_bytes([Path(cfg['draft'])]).items() if k not in CPU_TENSORS)
+        if cfg.get('trunk_decode_q6k'):
+            weights += trunk_twin_bytes(model_shards(model))
+        model_b = weights * 1.01
+        one = lambda key: max(meta.get(f'{arch}.{key}') or [0]) if isinstance(meta.get(f'{arch}.{key}'), list) else (meta.get(f'{arch}.{key}') or 0)
+        n_layer = meta[f'{arch}.block_count'] - len(nextn)
+        interval = one('full_attention_interval') or 4
+        n_attn = sum(1 for i in range(n_layer) if (i + 1) % interval == 0)
+        kvh, n_head, n_embd = one('attention.head_count_kv'), one('attention.head_count'), one('embedding_length')
+        kl = one('attention.key_length') or (n_embd // n_head if n_head else 0)
+        vl = one('attention.value_length') or kl
+        d_inner, d_state, groups = one('ssm.inner_size'), one('ssm.state_size'), one('ssm.group_count')
+        d_conv = one('ssm.conv_kernel') or 4
+        cells, slots, ub = kv_pool_cells(cfg), cfg.get('parallel', 1), cfg['ubatch']
+        mask = 2 if cfg.get('flash_attention', 'on') != 'off' else 4 + 4 * n_head
+        rows = qwen35_token_rows(meta, arch) * 4
+        rs_rows = slots * (1 + (draft_limit(cfg) if cfg.get('mtp') else 0))
+        kv_b = cells * n_attn * kvh * (kl + vl) * KV_ELEM_BYTES.get(cfg['kv'], 2.0)
+        kv_b += rs_rows * (n_layer - n_attn) * ((d_conv - 1) * (d_inner + 2 * groups * d_state) + d_state * d_inner) * 4
+        compute_b = ub * (rows + PROMPT_GROWTH_BYTES_PER_UBATCH_TOKEN) + cells * ub * mask
+        if builtin or draft > 0:
+            dub = min(ub, draft_ubatch(cells))
+            mtp_b = draft * 1.01 + cells * max(1, len(nextn)) * kvh * (kl + vl) * 2 + dub * rows + cells * dub * mask
+        if cfg.get('vision'):
+            mm = mmproj_path(cfg, model)
+            if mm and mm.is_file(): vision_b = mm.stat().st_size + VISION_EXTRA
+    elif qwen4exp_family(meta) == QWEN4_FAMILY:
+        k = 'qwen4exp.'
+        appended = appended_blocks(meta, 'qwen4exp')
+        trunk = meta[k+'block_count'] - len(appended)
+        recurrent = meta[k+'attention.recurrent_layers'][:trunk]
+        attention = [i for i, rec in enumerate(recurrent) if not rec]
+        cells = (kv_pool_cells(cfg) + 255) // 256 * 256
+        slots, ub = cfg.get('parallel', 1), min(cfg['ubatch'], cells)
+        hidden, hc = meta[k+'embedding_length'], meta[k+'hyper_connection.count']
+        draft = Path(cfg['draft']) if cfg.get('mtp') and cfg.get('draft') else None
+        skip = tuple(f'blk.{i}.' for i in appended)
+        weights = sum(size for name, size in tb.items() if name not in CPU_TENSORS and not name.startswith(skip))
+        if cfg.get('trunk_decode_q6k'): weights += trunk_twin_bytes(model_shards(model), skip)
+        model_b = weights * 1.01
+        kv_b = qwen4_cache(meta, attention, cells, KV_ELEM_BYTES[cfg['kv']], cfg.get('qsa'))
+        inner, state, groups = (meta[k+s] for s in ('ssm.inner_size', 'ssm.state_size', 'ssm.group_count'))
+        hv = meta[k+'ssm.time_step_rank']
+        rollback = max(draft_limit(cfg) if draft else 0, 8 if cfg.get('ngram_spec') else 0)
+        rs = sum(recurrent) * (inner * state + (meta[k+'ssm.conv_kernel'] - 1) * (inner + 2 * groups * state))
+        ple = len(meta.get(k+'ple.layers', [])) * (meta.get(k+'ple.conv_kernel', 1) - 1) * meta.get(k+'ple.ngram_size', 0) * hc * hidden
+        records = sum(recurrent) * 2 * max(8, rollback + 1) * (hv * state + groups * state + hv)
+        kv_b += 4 * slots * ((rs + ple) * (rollback + 1) + records)
+        stream = 4 * hc * hidden
+        rows = 4 * qwen35_token_rows(meta, 'qwen4exp') + stream
+        if cfg.get('qsa'):
+            strip = min(ub, 512)
+            ratio = min(meta[k+'attention.compress_ratios'][i] for i in attention)
+            scores = 4 * meta[k+'attention.indexer.head_count'] * strip * ((cells + ratio - 1) // ratio)
+            compute_b = max(ub * rows, ub * stream + scores) + ub * stream + cells * QWEN4_CELL_BYTES + QWEN4_FIXED_BYTES
+        else:
+            mask_bytes = 2 if cfg.get('flash_attention') == 'on' else 4 + 4 * meta[k+'attention.head_count']
+            compute_b = max(ub * rows, ub * stream + cells * ub * mask_bytes) + ub * stream
+        if draft and draft.is_file():
+            dm = metadata(draft)
+            blocks = sorted(appended_blocks(dm, 'qwen4exp'))
+            mtp_b = sum(v for n, v in tensor_bytes([draft]).items() if n not in CPU_TENSORS) * 1.01
+            mtp_b += qwen4_cache(dm, blocks, cells, 2, cfg.get('qsa')) + cells * QWEN4_DRAFT_CELL_BYTES
+            for i in blocks:
+                ratio = dm[k+'attention.compress_ratios'][i] or meta[k+'attention.compress_ratios'][attention[-1]]
+                mtp_b += 4 * (dm[k+'attention.indexer.top_k'] + ratio - 1) * (slots * 8 + 2)
+            mtp_b += min(ub, draft_ubatch(cells)) * (4 * qwen35_token_rows(dm, 'qwen4exp') + stream)
+        mm = mmproj_path(cfg, model) if cfg.get('vision') else None
+        if mm and mm.is_file():
+            vm = metadata(mm)
+            vision_b = sum(tensor_bytes([mm]).values()) * 1.01
+            native_grid = vm['clip.vision.image_size'] // vm['clip.vision.patch_size']
+            patches = max(native_grid ** 2, cfg.get('image_min_tokens', 0) * vm['clip.vision.spatial_merge_size'] ** 2)
+            vision_b += 4 * patches * (4 * vm['clip.vision.embedding_length'] + 2 * vm['clip.vision.feed_forward_length'])
+    elif arch == 'qwen4exp':
+        cells, slots = kv_pool_cells(cfg), cfg.get('parallel', 1)
+        n_attn = meta[f'{arch}.block_count'] // max(1, meta.get(f'{arch}.full_attention_interval', 1))
+        kvh, kl = meta[f'{arch}.attention.head_count_kv'], meta[f'{arch}.attention.key_length']
+        vl, il = meta.get(f'{arch}.attention.value_length', kl), meta.get(f'{arch}.attention.indexer.key_length', 0)
+        elem = KV_ELEM_BYTES.get(cfg['kv'], 2.0)
+        per_cell_layer = kvh * (kl + vl) * elem + (il * 2 * 2 if cfg.get('qsa') else 0)
+        model_b = sum(v for k, v in tb.items() if k not in CPU_TENSORS) * 1.01
+        if cfg.get('trunk_decode_q6k'):
+            model_b += trunk_twin_bytes(model_shards(model)) * 1.01
+        kv_b = cells * n_attn * per_cell_layer + slots * RS_BYTES_PER_SLOT
+        compute_b = compute_bytes(cfg['ubatch'], cells) + cfg['ubatch'] * PROMPT_GROWTH_BYTES_PER_UBATCH_TOKEN
+        if cfg.get('vision'):
+            mm = mmproj_path(cfg, model)
+            if mm and mm.is_file(): vision_b = mm.stat().st_size + VISION_EXTRA
+        if cfg.get('mtp') and cfg.get('draft') and Path(cfg['draft']).is_file():
+            mtp_b = Path(cfg['draft']).stat().st_size * 1.1 + cells * (kvh * (kl + vl) * 2 + (il * 2 if cfg.get('qsa') else 0)) + 300 * MIB + DRAFT_COMPUTE_BYTES
+    elif arch and isinstance(meta.get(f'{arch}.block_count'), int):
+        mtp_blocks = appended_blocks(meta, arch) if cfg.get('mtp') else set()
+        skip = appended_blocks(meta, arch) - mtp_blocks
+        block = lambda name: int(name.split('.')[1]) if re.match(r'blk\.\d+\.', name) else -1
+        model_b = sum(v for k, v in tb.items() if k not in CPU_TENSORS and block(k) not in skip) * 1.01
+        n_layer = meta[f'{arch}.block_count'] - len(appended_blocks(meta, arch))
+        per_layer = lambda key: (list(meta.get(f'{arch}.{key}')[:n_layer]) + [0] * (n_layer - len(meta.get(f'{arch}.{key}')))) if isinstance(meta.get(f'{arch}.{key}'), list) else [meta.get(f'{arch}.{key}') or 0] * n_layer
+        biggest = lambda key: max(meta.get(f'{arch}.{key}') or [0]) if isinstance(meta.get(f'{arch}.{key}'), list) else (meta.get(f'{arch}.{key}') or 0)
+        kvh, ff = per_layer('attention.head_count_kv'), per_layer('feed_forward_length')
+        interval = meta.get(f'{arch}.full_attention_interval')
+        if interval and not isinstance(meta.get(f'{arch}.attention.head_count_kv'), list):
+            kvh = [h if (i + 1) % interval == 0 else 0 for i, h in enumerate(kvh)]
+        n_embd, n_head = biggest('embedding_length'), biggest('attention.head_count')
+        kl = meta.get(f'{arch}.attention.key_length') or (n_embd // n_head if n_head else 0)
+        vl = meta.get(f'{arch}.attention.value_length') or kl
+        cells, slots, elem = kv_pool_cells(cfg), cfg.get('parallel', 1), KV_ELEM_BYTES.get(cfg['kv'], 2.0)
+        window = meta.get(f'{arch}.attention.sliding_window')
+        for i, h in enumerate(kvh):
+            kv_b += (min(cells, slots * window + cfg['ubatch']) if window and i % 2 == 0 else cells) * h * (kl + vl) * elem
+        d_inner, d_state = meta.get(f'{arch}.ssm.inner_size'), meta.get(f'{arch}.ssm.state_size')
+        if d_inner and d_state:
+            per_ff = isinstance(meta.get(f'{arch}.feed_forward_length'), list)
+            n_rec = sum(1 for h, f in zip(kvh, ff) if not h and not (per_ff and f))
+            conv = ((meta.get(f'{arch}.ssm.conv_kernel') or 4) - 1) * (d_inner + 2 * (meta.get(f'{arch}.ssm.group_count') or 1) * d_state)
+            kv_b += (slots + 1) * n_rec * (conv + d_inner * d_state) * 4
+        used, ff_exp = biggest('expert_used_count'), biggest('expert_feed_forward_length')
+        ffn_rows = used * ff_exp if used and ff_exp else max(ff or [0])
+        compute_b = cfg['ubatch'] * (n_embd * GENERIC_EMBD_ROWS + ffn_rows * GENERIC_FFN_ROWS) * 4
+        if mtp_blocks:
+            all_kvh = meta.get(f'{arch}.attention.head_count_kv')
+            for b in mtp_blocks:
+                h = all_kvh[b] if isinstance(all_kvh, list) and b < len(all_kvh) else (all_kvh or 0)
+                mtp_b += cells * h * (kl + vl) * 2
+            mtp_b += draft_ubatch(cells) * (n_embd * GENERIC_EMBD_ROWS + ffn_rows * GENERIC_DRAFT_FFN_ROWS) * 4 + cells * DRAFT_MASK_BYTES_PER_CELL
+        if cfg.get('vision'):
+            mm = mmproj_path(cfg, model)
+            if mm and mm.is_file(): vision_b = mm.stat().st_size + VISION_EXTRA
+    else:
+        estimated = False
+        model_b = sum(v for k, v in tb.items() if k not in CPU_TENSORS)
+
+    err = measured_error(model, cfg)
+    headroom = (max(err, -1024 * MIB) + MEASURED_HEADROOM if err is not None else HOST_EXPERT_MARGIN)
+    compute_b += headroom
+
+    # Subtract offloaded MoE layers when host_experts is enabled
+    if arch not in NATIVE_LAYERS and os.environ.get('STRIX_HOST_EXPERTS') != '0' and cfg.get('host_experts') is not False:
+        try:
+            host = set(host_expert_layers(model, cfg))
+            if host:
+                skip_exp = appended_blocks(meta, arch) if not (cfg.get('mtp') and builtin_mtp(model)) else set()
+                moved_experts = sum(v for layer, v in expert_bytes_by_layer(tb, skip_exp).items() if layer in host)
+                host_layers = len(host)
+                model_b = max(0.0, model_b - moved_experts)
+        except Exception:
+            pass
+
+    carve = dedicated_vram_bytes()
+    usable = round(carve * CARVE_USABLE - OTHERS_GROWTH) if carve else None
+    total = round(model_b + kv_b + mtp_b + vision_b + compute_b)
+    return {
+        'max_vram': carve,
+        'usable_vram': usable,
+        'model': round(model_b),
+        'kv': round(kv_b),
+        'mtp': round(mtp_b),
+        'vision': round(vision_b),
+        'compute': round(compute_b),
+        'ngram_host': round(cpu_offload + moved_experts),
+        'host_layers': host_layers,
+        'total': total,
+        'kv_type': cfg.get('kv', 'f16'),
+        'estimated': estimated,
+    }
+
+
+def gpu_memory_breakdown(model, cfg, tb=None):
+    try:
+        return gpu_need_parts(model, cfg, tb if tb is not None else tensor_bytes(model_shards(model)))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error):
+        return None
 
 
 def gpu_need_bytes(model, cfg, tb):
@@ -1582,9 +1886,10 @@ def gpu_need_nemo(model, meta, cfg, tb):
         need += cells * (2 * width + index + DRAFT_MASK_BYTES_PER_CELL)
         need += min(ubatch, draft_ubatch(cells)) * rows
     elif cfg.get('mtp') and cfg.get('draft') and Path(cfg['draft']).is_file():
-        need += Path(cfg['draft']).stat().st_size * 1.05 + 768 * MIB
+        need += Path(cfg['draft']).stat().st_size * 1.01 + 97 * MIB
         need += cells * (2 * width + index + DRAFT_MASK_BYTES_PER_CELL)
         need += min(ubatch, draft_ubatch(cells)) * rows
+    need += nemo_twin_bytes(model, meta)
     projector = mmproj_path(cfg, model) if cfg.get('vision') else None
     if projector and projector.is_file(): need += projector.stat().st_size + VISION_EXTRA
     return need
@@ -2024,7 +2329,13 @@ def runtime_environment(cfg, model=None):
                 STRIX_HEAD_SCREEN_Q4='1',
                 STRIX_HEAD_SCREEN_SIGMA='6.0',
                 STRIX_HEAD_SCREEN_MARGIN='10.0',
+                STRIX_MMVQ_MOE_R4='3',
             )
+            if cfg.get('parallel', 1) > 1:
+                env['STRIX_MOE_VEC_MAX'] = '6'
+                if cfg.get('mtp'):
+                    dm = min(int(cfg.get('draft_max') or 2), 2)
+                    env['STRIX_SPEC_DRAFT_BY_SLOTS_SAMPLED'] = ','.join(str(x) for x in (dm, min(dm, 2), min(dm, 1), min(dm, 1), 0))
             if cfg.get('mtp'):
                 env.update(
                     STRIX_DRAFT_OUTPUT_IQ4XS='1',
@@ -2127,6 +2438,10 @@ def argv(model, cfg, net=None):
         # every endpoint but /health then wants it: the manager's own requests and the app's chat send it
         args += ['--api-key', net['api_key']]
     if model.get('architecture') in NATIVE_LAYERS:
+        if cfg.get('parallel', 1) > 1:
+            args += ['-kvu']
+            if pool > cfg['context']:
+                args += ['--kv-unified-per-slot', str(cfg['context'])]
         args += ['--offline', '--no-ui', '--reasoning-effort', thinking_efforts(model)[cfg['thinking']], '--temp', '1',
                  '--top-p', '0.95' if glimmer else '1', '--top-k', '64' if glimmer else '0', '--min-p', '0' if glimmer else '0.005']
         if cfg.get('vision'):
@@ -3088,12 +3403,16 @@ def handle(op, data):
         companions['projector_paths'] = [x['path'] for x in entries if x['role'] == 'projection'
                                          and projector_matches(m, Path(x['path']))]
         cfg = profile(m)
+        if 'preview' in data:
+            cfg = validate_profile(data['preview'], m, check_fit=False)
         if family in (GLIMMER_FAMILY, NEMO_FAMILY):
-            if 'preview' in data: cfg = validate_profile(data['preview'], m, check_fit=False)
             plan = context_plan(m, cfg)
+            plan['breakdown'] = gpu_memory_breakdown(m, cfg)
             companions['fit'] = plan
             return {'model':m,'profile':cfg,'companions':companions,'gpu_budget':plan['gpu_budget']}
-        return {'model':m,'profile':cfg,'companions':companions,'gpu_budget':profile_gpu_budget(m,cfg)}
+        bd = gpu_memory_breakdown(m, cfg)
+        companions['fit'] = {'contexts': None, 'gpu_budget': bd['total'] if bd else None, 'breakdown': bd}
+        return {'model':m,'profile':cfg,'companions':companions,'gpu_budget':bd['total'] if bd else profile_gpu_budget(m,cfg)}
     if op=='roots':
         roots=data['roots']
         if not isinstance(roots,list) or not 1 <= len(roots) <= 12: fail('roots_count')
@@ -3111,7 +3430,9 @@ def handle(op, data):
         all_cfg=settings();all_cfg['profiles'][m['id']]={**cfg,'version':PROFILE_VERSION};atomic_json(DATA/'settings.json',all_cfg)
         s=state()
         live=apply_live(s,m,cfg) if s.get('identity') else False
-        return {'profile':cfg,'fit':plan,'gpu_budget':plan['gpu_budget'] if plan else profile_gpu_budget(m,cfg),
+        bd = gpu_memory_breakdown(m, cfg)
+        fit_out = ({**plan, 'breakdown': bd} if plan else {'contexts': None, 'gpu_budget': bd['total'] if bd else None, 'breakdown': bd})
+        return {'profile':cfg,'fit':fit_out,'gpu_budget':fit_out['gpu_budget'],
                 'restart_required':bool(s.get('identity')) and not live,'applied_live':live,'argv':masked(argv(m,cfg))}
     if op=='network': return network_view()
     if op=='save_network':

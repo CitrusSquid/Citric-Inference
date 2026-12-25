@@ -318,8 +318,20 @@
       "card": "Mistral 5 Nano Preview needs a GPU memory setting of at least 64 GB. The four parts and optional BF16 image projector total 58.6 GB. Keep them together; the first part contains only metadata. An existing single-file conversion works too. The built-in draft head is on by default. Rulith converted mistralai/NemoChonk-Nano-95B-A7B-Preview to GGUF. The experts keep their original MXFP4 values and scales. Only the dense weights lose precision (BF16 to Q8_0). Small tensors use F32, with the sigmoid already applied to constant stream gates. The vision weights stay in BF16. Mistral 5 Ecosystem Open-Weight License: retain the 2026 - Mistral copyright and permission notices in all copies or substantial portions. Before using the model or derivatives for any purpose, obtain a separate commercial license if you or an affiliate operates a Model as a Service business, or combined revenue exceeds US$1 billion in any consecutive 12 months. This includes third-party inference or post-training with meaningful control over inputs, parameters or training data, not feature-only embedded use or mere relay. Exceptions to the commercial requirement: temporary internal testing, evaluation or benchmarking without third-party access, and use through official Mistral products. Provided as is, without warranty. See LICENSE.md; contact mistral.ai/contact/.",
       "thinking": "This model always reasons. Choose Low, High or Maximum. A request can override this setting with reasoning_effort.",
       "budgetHelp": "Estimated full GPU load including headroom, not a measured peak. Longer contexts, drafting and larger images can use more memory.",
-      "draftMax": "The built-in head drafts up to three tokens per step. Try two or three.",
+      "draftMax": "The built-in head drafts up to two tokens per step.",
       "imageMinTokens": "Use 0 to keep the projector’s default minimum."
+    },
+    "vram": {
+      "title": "Estimated GPU memory",
+      "usable": "{{size}} usable",
+      "limit": "Usable VRAM limit",
+      "model": "Model",
+      "kv": "KV cache",
+      "mtp": "MTP",
+      "vision": "Vision",
+      "compute": "Compute",
+      "offloaded": "Offloaded to RAM (embeddings / N-gram): {{size}}",
+      "offloadedLayers": "Offloaded to RAM ({{count}} expert layers + embeddings / N-gram): {{size}}"
     },
     "qwen4": {
       "attention": "Flash attention and QSA enabled by default",

@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { cn } from '@/lib/utils'
-import { autoloadEnabled, fileName, gb, modelLabel, request, sameNetwork, serverState, setAutoloadEnabled, useStrixLlamaNetwork, useStrixLlamaStatus, type ContextPlan, type Model, type Profile } from './status'
+import { autoloadEnabled, fileName, gb, modelLabel, request, sameNetwork, serverState, setAutoloadEnabled, useStrixLlamaNetwork, useStrixLlamaStatus, type ContextPlan, type Model, type Profile, type VramBreakdown } from './status'
 import { sameProfile, useModelStore } from './store'
 import { Choice, NumberField, Notice, Row, Section, StatePill, useTr } from './parts'
 
@@ -54,16 +54,17 @@ export default function ConfigurationView() {
   const profileDirty = !!profile && !sameProfile(profile, saved)
   const [preview, setPreview] = useState<{ profile: Profile; fit: ContextPlan }>()
   useEffect(() => {
-    if (!planned || !profile || !profileDirty) return
+    if (!selected || !profile || !profileDirty) return
     let active = true
     const timer = setTimeout(() => {
       request<{ companions: { fit: ContextPlan } }>('profile', { id: selected, preview: profile })
         .then(result => { if (active) setPreview({ profile, fit: result.companions.fit }) }).catch(() => {})
     }, 250)
     return () => { active = false; clearTimeout(timer) }
-  }, [planned, selected, profile, profileDirty])
+  }, [selected, profile, profileDirty])
   const fit = preview && preview.profile === profile ? preview.fit : companions?.fit
   const budget = fit?.gpu_budget ?? gpuBudget
+  const breakdown = fit?.breakdown ?? null
   const netDirty = !!network && !!netDraft && !sameNetwork(netDraft, network.saved)
   const dirty = profileDirty || netDirty
   // saved but not in effect: the server runs this model with other settings
@@ -133,6 +134,7 @@ export default function ConfigurationView() {
         </Section>
 
         <Section label={tr('config.context.title')}>
+          {breakdown && <VramBar breakdown={breakdown} />}
           {fullOffload && <Row title={tr('config.qwen4.budget')} description={tr(glimmer ? 'config.glimmer.budgetHelp' : nemo ? 'config.nemo.budgetHelp' : 'config.qwen4.budgetHelp')}
             note={fit?.error && <Notice tone="warning">{tr(`errors.${fit.error}`, fit.params)}</Notice>}
             control={<span className="text-sm tabular-nums">{budget != null ? gb(budget) : '—'}</span>} />}
@@ -155,7 +157,7 @@ export default function ConfigurationView() {
 
         <Section label={tr('config.concurrency.title')}>
           <Row title={tr('config.concurrency.parallel')} description={tr('config.concurrency.parallelHelp')} info={fullOffload ? undefined : tr('config.concurrency.parallelInfo')}
-            control={<NumberField ariaLabel={tr('config.concurrency.parallel')} disabled={planned} value={p.parallel} onChange={set('parallel')} min={1} max={16} />} />
+            control={<NumberField ariaLabel={tr('config.concurrency.parallel')} disabled={glimmer} value={p.parallel} onChange={set('parallel')} min={1} max={16} />} />
           {/* the pool is shared by several conversations: with one, the manager ignores it and the pool is the context */}
           <Row title={tr('config.concurrency.kvPool')} info={fullOffload ? undefined : tr('config.concurrency.kvPoolInfo')} disabled={(p.parallel ?? 1) < 2}
             description={(p.parallel ?? 1) < 2 ? tr('config.concurrency.kvPoolSingle') : tr('config.concurrency.kvPoolHelp')}
@@ -178,7 +180,7 @@ export default function ConfigurationView() {
                 ...drafts.map(d => ({ value: d.path, label: d.filename, hint: [d.quant, gb(d.size)].filter(Boolean).join(' · ') })),
               ]} />} />
           <Row title={tr('config.speculative.draftMax')} description={tr(glimmer ? 'config.glimmer.draftMax' : nemo ? 'config.nemo.draftMax' : qwen4 ? 'config.qwen4.draftMax' : 'config.speculative.draftMaxHelp')} disabled={!p.mtp}
-            control={<NumberField ariaLabel={tr('config.speculative.draftMax')} disabled={!p.mtp} value={p.draft_max} onChange={set('draft_max')} min={1} max={glimmer ? 15 : nemo ? 3 : 8} suffix={tr('units.tokens')} />} />
+            control={<NumberField ariaLabel={tr('config.speculative.draftMax')} disabled={!p.mtp} value={p.draft_max} onChange={set('draft_max')} min={1} max={glimmer ? 15 : nemo ? 2 : 8} suffix={tr('units.tokens')} />} />
           {!glimmer && <Row title={tr('config.speculative.draftMin')} description={tr('config.speculative.draftMinHelp')} disabled={!p.mtp}
             control={<NumberField ariaLabel={tr('config.speculative.draftMin')} disabled={!p.mtp} value={p.draft_min} onChange={set('draft_min')} min={0} max={1} step={0.05} />} />}
         </Section>
@@ -232,6 +234,61 @@ export default function ConfigurationView() {
             <Button size="sm" variant={running ? 'outline' : 'default'} className="h-8" disabled={busy || netBusy} onClick={() => void onSave()}>{tr('actions.save')}</Button>
             {running && <Button size="sm" className="h-8" disabled={busy || netBusy} onClick={() => void onReload()}><RotateCw className="size-3.5" />{tr('actions.saveReload')}</Button>}
           </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
+  const tr = useTr()
+  const max = Math.max(b.max_vram || 0, b.total || 0, 1)
+  const over = b.usable_vram != null ? b.total > b.usable_vram : (b.max_vram != null && b.total > b.max_vram)
+  const pct = (bytes: number) => `${Math.max(0, Math.min(100, (bytes / max) * 100)).toFixed(2)}%`
+  const segments = [
+    { key: 'model', label: tr('config.vram.model'), value: b.model, color: 'bg-blue-500' },
+    { key: 'kv', label: `${tr('config.vram.kv')} (${b.kv_type})`, value: b.kv, color: 'bg-emerald-500' },
+    { key: 'mtp', label: tr('config.vram.mtp'), value: b.mtp, color: 'bg-violet-500' },
+    { key: 'vision', label: tr('config.vram.vision'), value: b.vision, color: 'bg-amber-500' },
+    { key: 'compute', label: tr('config.vram.compute'), value: b.compute, color: 'bg-slate-400' },
+  ].filter(seg => seg.value > 0)
+  return (
+    <div className="space-y-2.5 px-4 py-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-[13px] font-medium text-foreground">{tr('config.vram.title')}</span>
+        <span className={cn('text-xs tabular-nums', over ? 'font-medium text-destructive' : 'text-muted-foreground')}>
+          {b.max_vram ? `${gb(b.total)} / ${gb(b.max_vram)}` : gb(b.total)}
+          {b.usable_vram != null && b.usable_vram < (b.max_vram ?? Infinity) && (
+            <span className="ml-1.5 opacity-75">({tr('config.vram.usable', { size: gb(b.usable_vram) })})</span>
+          )}
+        </span>
+      </div>
+      <div className="relative h-3 w-full overflow-hidden rounded-full bg-muted">
+        <div className="flex h-full w-full">
+          {segments.map(seg => (
+            <div key={seg.key} className={cn('h-full transition-all duration-200', seg.color)}
+              style={{ width: pct(seg.value) }} title={`${seg.label}: ${gb(seg.value)}`} />
+          ))}
+        </div>
+        {b.usable_vram != null && b.max_vram != null && b.usable_vram < b.max_vram && (
+          <div aria-hidden className="pointer-events-none absolute inset-y-0 w-px bg-foreground/70"
+            style={{ left: pct(b.usable_vram) }} title={`${tr('config.vram.limit')}: ${gb(b.usable_vram)}`} />
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+        {segments.map(seg => (
+          <span key={seg.key} className="inline-flex items-center gap-1.5 tabular-nums">
+            <span aria-hidden className={cn('inline-block size-2 rounded-full', seg.color)} />
+            <span>{seg.label}</span>
+            <span className="text-foreground">{gb(seg.value)}</span>
+          </span>
+        ))}
+      </div>
+      {b.ngram_host > 0 && (
+        <div className="text-[11px] text-muted-foreground tabular-nums">
+          {b.host_layers > 0
+            ? tr('config.vram.offloadedLayers', { size: gb(b.ngram_host), count: b.host_layers })
+            : tr('config.vram.offloaded', { size: gb(b.ngram_host) })}
         </div>
       )}
     </div>

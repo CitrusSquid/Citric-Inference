@@ -24,7 +24,7 @@
 namespace {
 
 constexpr int Q4HS_MAX_T    = 8;
-constexpr int Q4HS_MAX_CAND = 8192;
+constexpr int Q4HS_MAX_CAND = 32768;
 
 struct q4hs_entry {
     int        device   = -1;
@@ -35,8 +35,7 @@ struct q4hs_entry {
     uint8_t  * d_qs     = nullptr;  // [N, n_groups * 16]
     _Float16 * d_sc     = nullptr;  // [N, n_groups]
     float    * d_rad    = nullptr;  // [N]
-    // Reusable scratch for T <= Q4HS_MAX_T
-    float    * d_hat_y  = nullptr;  // [Q4HS_MAX_T, N]
+    // Reusable scratch for T <= Q4HS_MAX_T (hat_y stored directly in dst)
     float    * d_xnorm  = nullptr;  // [Q4HS_MAX_T]
     uint32_t * d_max_lb = nullptr;  // [Q4HS_MAX_T]
     int32_t  * d_count  = nullptr;  // [Q4HS_MAX_T]
@@ -411,22 +410,20 @@ static __global__ void __launch_bounds__(256) q4hs_scan_generic_kernel(
     }
 }
 
-// Pass 2: write hat_y to dst and shortlist Cauchy-Schwarz survivors.
+// Pass 2: shortlist Cauchy-Schwarz survivors reading hat_y directly from dst (no extra copy).
 static __global__ void __launch_bounds__(256) q4hs_filter_kernel(
-        const float * __restrict__ d_hat_y,
+        const float * __restrict__ dst_hat_y,
         const float * __restrict__ d_rad,
         const float * __restrict__ d_xnorm,
         const uint32_t * __restrict__ d_max_lb,
         int32_t * __restrict__ d_count,
         int32_t * __restrict__ d_cands,
-        float * __restrict__ dst,
         int N, float margin) {
     const int r = (int) blockIdx.x * 256 + (int) threadIdx.x;
     const int t = (int) blockIdx.y;
     if (r >= N) return;
 
-    const float hy = d_hat_y[(size_t) t * (size_t) N + r];
-    dst[(size_t) t * (size_t) N + r] = hy;
+    const float hy = dst_hat_y[(size_t) t * (size_t) N + r];
 
     const float thresh = q4hs_ord2f(d_max_lb[t]) - margin;
     const float ub = hy + d_rad[r] * d_xnorm[t];
@@ -529,13 +526,11 @@ void ggml_cuda_head_screen_q4_prepare(ggml_backend_cuda_context & ctx, const ggm
     const size_t qs_bytes    = (size_t) N * (size_t) n_groups * 16;
     const size_t sc_bytes    = (size_t) N * (size_t) n_groups * sizeof(_Float16);
     const size_t rad_bytes   = (size_t) N * sizeof(float);
-    const size_t hat_bytes   = (size_t) Q4HS_MAX_T * (size_t) N * sizeof(float);
     const size_t cands_bytes = (size_t) Q4HS_MAX_T * Q4HS_MAX_CAND * sizeof(int32_t);
 
     CUDA_CHECK(cudaMalloc(&e.d_qs,     qs_bytes));
     CUDA_CHECK(cudaMalloc(&e.d_sc,     sc_bytes));
     CUDA_CHECK(cudaMalloc(&e.d_rad,    rad_bytes));
-    CUDA_CHECK(cudaMalloc(&e.d_hat_y,  hat_bytes));
     CUDA_CHECK(cudaMalloc(&e.d_xnorm,  Q4HS_MAX_T * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&e.d_max_lb, Q4HS_MAX_T * sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&e.d_count,  Q4HS_MAX_T * sizeof(int32_t)));
@@ -557,7 +552,7 @@ void ggml_cuda_head_screen_q4_prepare(ggml_backend_cuda_context & ctx, const ggm
     }
     fprintf(stderr, "Q4HS_HEAD built: type=%s N=%d K=%d (%.1f MiB Q4_G32+rad, %.1f MiB scratch, %.1f ms, margin=%.1f)\n",
             ggml_type_name(w->type), N, K, (qs_bytes + sc_bytes + rad_bytes) / (1024.0 * 1024.0),
-            (hat_bytes + cands_bytes) / (1024.0 * 1024.0), ms, q4hs_margin_env());
+            cands_bytes / (1024.0 * 1024.0), ms, q4hs_margin_env());
 }
 
 bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
@@ -569,6 +564,7 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
     const int T = (int) src1->ne[1];
     if (T < 1 || T > Q4HS_MAX_T || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+    if (dst->data == src1->data) return false;
 
     q4hs_entry e;
     {
@@ -587,15 +583,15 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
 
     q4hs_prep_kernel<<<T, 256, 0, stream>>>(x, e.d_xnorm, e.d_max_lb, e.d_count, e.K, sigma);
     if (T == 1) {
-        q4hs_scan_kernel<1><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, e.d_hat_y, e.d_max_lb, e.N, e.n_groups, e.K);
+        q4hs_scan_kernel<1><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     } else if (T == 2) {
-        q4hs_scan_kernel<2><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, e.d_hat_y, e.d_max_lb, e.N, e.n_groups, e.K);
+        q4hs_scan_kernel<2><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     } else if (T == 3) {
-        q4hs_scan_kernel<3><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, e.d_hat_y, e.d_max_lb, e.N, e.n_groups, e.K);
+        q4hs_scan_kernel<3><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     } else {
-        q4hs_scan_generic_kernel<<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, e.d_hat_y, e.d_max_lb, e.N, e.n_groups, e.K);
+        q4hs_scan_generic_kernel<<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     }
-    q4hs_filter_kernel<<<dim3((e.N + 255) / 256, T), 256, 0, stream>>>(e.d_hat_y, e.d_rad, e.d_xnorm, e.d_max_lb, e.d_count, e.d_cands, out, e.N, margin);
+    q4hs_filter_kernel<<<dim3((e.N + 255) / 256, T), 256, 0, stream>>>(out, e.d_rad, e.d_xnorm, e.d_max_lb, e.d_count, e.d_cands, e.N, margin);
     if (src0->type == GGML_TYPE_BF16) {
         q4hs_rescore_kernel<true><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
         q4hs_rescore_fallback_kernel<true><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
@@ -607,7 +603,18 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
 
     static const bool stats = getenv("STRIX_HEAD_SCREEN_STATS") && atoi(getenv("STRIX_HEAD_SCREEN_STATS")) != 0;
     static int logged = 0;
-    if (stats && logged < 24) {
+    if (stats && logged < 64) {
+#ifdef GGML_USE_HIP
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone) {
+            return true;
+        }
+#else
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            return true;
+        }
+#endif
         logged++;
         int32_t h_cnt[Q4HS_MAX_T] = {};
         float h_xn = 0.0f;
@@ -644,7 +651,6 @@ void ggml_cuda_head_screen_q4_release_buffer(const void * base, size_t size) {
                 if (e.d_qs)     cudaFree(e.d_qs);
                 if (e.d_sc)     cudaFree(e.d_sc);
                 if (e.d_rad)    cudaFree(e.d_rad);
-                if (e.d_hat_y)  cudaFree(e.d_hat_y);
                 if (e.d_xnorm)  cudaFree(e.d_xnorm);
                 if (e.d_max_lb) cudaFree(e.d_max_lb);
                 if (e.d_count)  cudaFree(e.d_count);

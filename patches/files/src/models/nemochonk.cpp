@@ -464,8 +464,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     static const bool sparse_dec = !getenv("NEMO_SPARSE_DECODE") || atoi(getenv("NEMO_SPARSE_DECODE")) != 0;
     static const bool sparse_pre = !getenv("NEMO_SPARSE_PREFILL") || atoi(getenv("NEMO_SPARSE_PREFILL")) != 0;
 
+    // Sparse decode/prefill kernels currently require F16 KV on NemoChonk; Q8_0 KV falls back to dense flash attention
+    // below instead of aborting on GGML_ASSERT(buffer).
     if (top_k && cparams.flash_attn && cparams.offload_kqv &&
-            (mctx_attn->type_k() == GGML_TYPE_F16 || mctx_attn->type_k() == GGML_TYPE_Q8_0) &&
+            mctx_attn->type_k() == GGML_TYPE_F16 &&
             mctx_attn->type_v() == mctx_attn->type_k() &&
             n_embd_head_k == 256 && n_embd_head_v == 256) {
         ggml_tensor * k_cache = mctx_attn->get_k(ctx0, il);
@@ -622,9 +624,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    // q | k (update-major) | v (update-major), then one causal depthwise convolution and SiLU over all of them
-    ggml_tensor * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    // q | k (update-major) | v (update-major), then one causal depthwise convolution and SiLU over all of them.
+    // Emit q, k, v back-to-back before CONCAT so shared-input MMVQ/QKV fusions can share a single Q8_1 quant of x.
+    ggml_tensor * gq = build_lora_mm(l.wq, x);
+    ggml_tensor * gk = build_lora_mm(l.wk, x);
+    ggml_tensor * gv = build_lora_mm(l.wv, x);
+    ggml_tensor * qkv = ggml_concat(ctx0, gq, gk, 0);
+    qkv = ggml_concat(ctx0, qkv, gv, 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
 
     ggml_tensor * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
@@ -639,8 +645,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     ggml_tensor * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f); // [d, h, r, n_tokens]
     ggml_tensor * value = part(h*d*(1 + r), v, r);                       // [v, h, r, n_tokens]
 
-    ggml_tensor * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x)); // [h*r, n_tokens], update-major
-    ggml_tensor * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt));
+    ggml_tensor * beta_raw  = build_lora_mm(l.ssm_beta, x);  // [h*r, n_tokens], update-major
+    ggml_tensor * alpha_raw = build_lora_mm(l.ssm_alpha, x); // [h, n_tokens]
+    ggml_tensor * beta = ggml_sigmoid(ctx0, beta_raw);
+    ggml_tensor * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha_raw, l.ssm_dt));
     g = ggml_mul(ctx0, g, l.ssm_a); // ssm_a = -exp(A_log)
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);

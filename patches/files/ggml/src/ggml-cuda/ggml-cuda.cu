@@ -6550,13 +6550,13 @@ static bool ggml_cuda_try_qkv_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph *
     const int64_t t = q->ne[1];
     if (!enabled || t < 128 || t > 32768 || !GGML_CUDA_CC_IS_RDNA3_5(cc) ||
             !ctx.stream_context().concurrent_events.empty() ||
-            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT,
-                                                GGML_OP_MUL_MAT, GGML_OP_CONCAT }, { i + 4 })) {
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT,
+                                                GGML_OP_CONCAT, GGML_OP_CONCAT }, { i + 4 })) {
         return false;
     }
     auto * k = graph->nodes[i + 1];
-    auto * qk = graph->nodes[i + 2];
-    auto * v = graph->nodes[i + 3];
+    auto * v = graph->nodes[i + 2];
+    auto * qk = graph->nodes[i + 3];
     auto * out = graph->nodes[i + 4];
     auto * x = q->src[1];
     const int last = i + 4;
@@ -6593,13 +6593,13 @@ static bool ggml_cuda_try_qkv_mmvq(ggml_backend_cuda_context & ctx, ggml_cgraph 
     const int64_t t = q->ne[1];
     if (!enabled || t < 1 || t > 4 || !GGML_CUDA_CC_IS_RDNA3_5(cc) ||
             !ctx.stream_context().concurrent_events.empty() ||
-            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT,
-                                                GGML_OP_MUL_MAT, GGML_OP_CONCAT }, { i + 4 })) {
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT,
+                                                GGML_OP_CONCAT, GGML_OP_CONCAT }, { i + 4 })) {
         return false;
     }
     auto * k = graph->nodes[i + 1];
-    auto * qk = graph->nodes[i + 2];
-    auto * v = graph->nodes[i + 3];
+    auto * v = graph->nodes[i + 2];
+    auto * qk = graph->nodes[i + 3];
     auto * out = graph->nodes[i + 4];
     auto * x = q->src[1];
     const int last = i + 4;
@@ -6610,12 +6610,16 @@ static bool ggml_cuda_try_qkv_mmvq(ggml_backend_cuda_context & ctx, ggml_cgraph 
             !ggml_cuda_check_fusion_memory_ranges(graph, i, 5, &last, 1)) {
         return false;
     }
+    const ggml_type w0_type = q->src[0]->type;
+    if (w0_type != GGML_TYPE_Q8_0 && w0_type != GGML_TYPE_Q6_K) {
+        return false;
+    }
     for (auto * projection : { q, k, v }) {
         const auto * w = projection->src[0];
         if (projection->src[1] != x || projection->type != GGML_TYPE_F32 || projection->ne[1] != t ||
                 !ggml_is_matrix(projection) || !ggml_is_contiguous(projection) ||
                 projection->op_params[1] == GGML_HINT_SRC0_IS_HADAMARD || w->op != GGML_OP_NONE ||
-                w->type != GGML_TYPE_Q8_0 || w->ne[0] != 3072 || w->ne[1] != projection->ne[0] ||
+                w->type != w0_type || w->ne[0] != 3072 || w->ne[1] != projection->ne[0] ||
                 !ggml_is_matrix(w) || !ggml_is_contiguous(w) || !ggml_backend_buffer_is_cuda(w->buffer) ||
                 ggml_cuda_mean4_ranges_overlap(w, out)) {
             return false;

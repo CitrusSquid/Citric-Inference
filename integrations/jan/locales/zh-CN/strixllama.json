@@ -318,8 +318,20 @@
       "card": "Mistral 5 Nano 预览版至少需要分配 64 GB 显存。主模型的四个分片与可选的 BF16 视觉投影共 58.6 GB。请放在同一文件夹中，第一片只含元数据。已有的单文件转换版也能用。默认启用内置草稿头。Rulith 将 mistralai/NemoChonk-Nano-95B-A7B-Preview 转换为 GGUF，保留了专家权重原有的 MXFP4 数值和缩放系数。只有稠密权重从 BF16 转为 Q8_0，损失了精度。小张量以 F32 保存，恒定的流门控值已做 sigmoid 运算。视觉权重仍为 BF16。Mistral 5 Ecosystem Open-Weight License：所有副本或实质性部分均须保留 2026 - Mistral 版权及许可声明。若您或关联方经营模型即服务业务，或合计收入在任意连续 12 个月内超过 10 亿美元等值，出于任何目的使用模型或衍生作品前均须另获商业许可。模型即服务包括向第三方提供可实质控制输入、参数或训练数据的推理或后训练服务，不含仅嵌入特定功能或单纯转发。商业许可要求的例外为不向第三方开放、仅供内部临时测试、评估或基准测量，以及通过 Mistral 官方产品使用。模型按原样提供，不作担保。详见 LICENSE.md，联系 mistral.ai/contact/。",
       "thinking": "此模型始终会思考，可选择低、高或最高。单次请求可用 reasoning_effort 覆盖此设置。",
       "budgetHelp": "按全部加载到 GPU 并预留余量估算，不是实测峰值。更长的上下文、草稿推理和更大的图像可能需要更多显存。",
-      "draftMax": "内置草稿头每步最多起草 3 个词元，建议选 2 或 3。",
+      "draftMax": "内置草稿头每步最多起草 2 个词元。",
       "imageMinTokens": "设为 0 时使用视觉投影模型的默认下限。"
+    },
+    "vram": {
+      "title": "预计显存用量",
+      "usable": "可用 {{size}}",
+      "limit": "可用显存上限",
+      "model": "模型",
+      "kv": "KV 缓存",
+      "mtp": "MTP",
+      "vision": "视觉",
+      "compute": "计算缓冲",
+      "offloaded": "卸载到内存（词表 / N-gram）：{{size}}",
+      "offloadedLayers": "卸载到内存（{{count}} 层专家 + 词表 / N-gram）：{{size}}"
     },
     "qwen4": {
       "attention": "默认启用 Flash Attention 和稀疏注意力（QSA）",
