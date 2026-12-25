@@ -2854,7 +2854,7 @@ def profile_gpu_budget(model, cfg):
         return None
 
 
-def context_plan(model, cfg):
+def context_plan(model, cfg, tb=None):
     """Offer only contexts that fit the same placement budget used for launch."""
     carve = dedicated_vram_bytes()
     room = carve * CARVE_USABLE - OTHERS_GROWTH if carve else None
@@ -2863,7 +2863,7 @@ def context_plan(model, cfg):
     if carve and family_of(model) == NEMO_FAMILY and carve < 64 << 30:
         plan.update(contexts=[], error='nano_carve', params={'carve': round(carve / (1 << 30), 1)})
     try:
-        tensors = tensor_bytes(model_shards(model))
+        tensors = tb if tb is not None else tensor_bytes(model_shards(model))
         need = round(gpu_need_bytes(model, cfg, tensors))
         plan['gpu_budget'] = need
         if not room or plan.get('error'): return plan
@@ -3408,8 +3408,9 @@ def handle(op, data):
         if 'preview' in data:
             cfg = validate_profile(data['preview'], m, check_fit=False)
         if family in (GLIMMER_FAMILY, NEMO_FAMILY):
-            plan = context_plan(m, cfg)
-            plan['breakdown'] = gpu_memory_breakdown(m, cfg)
+            tb = tensor_bytes(model_shards(m))
+            plan = context_plan(m, cfg, tb=tb)
+            plan['breakdown'] = gpu_memory_breakdown(m, cfg, tb=tb)
             companions['fit'] = plan
             return {'model':m,'profile':cfg,'companions':companions,'gpu_budget':plan['gpu_budget']}
         bd = gpu_memory_breakdown(m, cfg)

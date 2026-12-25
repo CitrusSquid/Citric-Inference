@@ -52,17 +52,41 @@ export default function ConfigurationView() {
   const drafts = catalog?.models.filter(m => m.role === 'draft' && m.architecture === draftArch && companions?.draft_paths?.includes(m.path) !== false) || []
   const running = !!status?.identity && status.model_path === model?.path
   const profileDirty = !!profile && !sameProfile(profile, saved)
-  const [preview, setPreview] = useState<{ profile: Profile; fit: ContextPlan }>()
+  const [preview, setPreview] = useState<{ id: string; fit: ContextPlan }>()
+  const [previewing, setPreviewing] = useState(false)
   useEffect(() => {
-    if (!selected || !profile || !profileDirty) return
+    if (!selected || !profile) {
+      setPreview(undefined)
+      setPreviewing(false)
+      return
+    }
+    if (!profileDirty) {
+      setPreview(undefined)
+      setPreviewing(false)
+      return
+    }
     let active = true
+    setPreviewing(true)
     const timer = setTimeout(() => {
       request<{ companions: { fit: ContextPlan } }>('profile', { id: selected, preview: profile })
-        .then(result => { if (active) setPreview({ profile, fit: result.companions.fit }) }).catch(() => {})
-    }, 250)
+        .then(result => {
+          if (active && result.companions?.fit) {
+            setPreview({ id: selected, fit: result.companions.fit })
+          }
+        })
+        .catch(() => {})
+        .finally(() => { if (active) setPreviewing(false) })
+    }, 60)
     return () => { active = false; clearTimeout(timer) }
-  }, [selected, profile, profileDirty])
-  const fit = preview && preview.profile === profile ? preview.fit : companions?.fit
+  }, [
+    selected, profileDirty,
+    profile?.context, profile?.kv, profile?.parallel, profile?.kv_pool,
+    profile?.batch, profile?.ubatch, profile?.mtp, profile?.draft,
+    profile?.draft_max, profile?.vision, profile?.mmproj,
+    profile?.host_experts, profile?.gpu_layers, profile?.flash_attention,
+    profile?.qsa, profile?.ngram_spec, profile?.trunk_decode_q6k,
+  ])
+  const fit = preview && preview.id === selected ? preview.fit : companions?.fit
   const budget = fit?.gpu_budget ?? gpuBudget
   const breakdown = fit?.breakdown ?? null
   const netDirty = !!network && !!netDraft && !sameNetwork(netDraft, network.saved)
@@ -134,7 +158,7 @@ export default function ConfigurationView() {
         </Section>
 
         <Section label={tr('config.context.title')}>
-          {breakdown && <VramBar breakdown={breakdown} />}
+          {breakdown && <VramBar breakdown={breakdown} updating={previewing} />}
           {fullOffload && <Row title={tr('config.qwen4.budget')} description={tr(glimmer ? 'config.glimmer.budgetHelp' : nemo ? 'config.nemo.budgetHelp' : 'config.qwen4.budgetHelp')}
             note={fit?.error && <Notice tone="warning">{tr(`errors.${fit.error}`, fit.params)}</Notice>}
             control={<span className="text-sm tabular-nums">{budget != null ? gb(budget) : '—'}</span>} />}
@@ -240,7 +264,7 @@ export default function ConfigurationView() {
   )
 }
 
-function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
+function VramBar({ breakdown: b, updating }: { breakdown: VramBreakdown; updating?: boolean }) {
   const tr = useTr()
   const limit = b.usable_vram ?? b.max_vram
   const max = Math.max(b.max_vram || 0, b.total || 0, 1)
@@ -257,7 +281,7 @@ function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
     { key: 'compute', label: tr('config.vram.compute'), value: b.compute, color: 'bg-slate-400' },
   ].filter(seg => seg.value > 0)
   return (
-    <div className="space-y-2.5 px-4 py-3">
+    <div className={cn('space-y-2.5 px-4 py-3 transition-opacity duration-150', updating && 'opacity-70')}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <span className="text-[13px] font-medium text-foreground">{tr('config.vram.title')}</span>
         <span className={cn('text-xs tabular-nums', over ? 'font-medium text-destructive' : 'text-muted-foreground')}>

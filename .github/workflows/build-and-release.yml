@@ -70,6 +70,7 @@ jobs:
           TAURI_ENV_PLATFORM: windows
           IS_TAURI: 'true'
         run: |
+          yarn build:tauri:plugin:api
           yarn build:extensions
           yarn copy:assets:tauri
           yarn download:bin
