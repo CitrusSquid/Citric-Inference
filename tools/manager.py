@@ -1054,7 +1054,7 @@ def profile(model):
                    kv='f16', flash_attention='on', ngram_spec=False, prompt_cache_disk=False, trunk_decode_q6k=False)
     if family == NEMO_FAMILY:
         cfg.update(gpu_layers=NATIVE_LAYERS[model['architecture']], host_experts=False,
-                   kv='f16', flash_attention='on', ngram_spec=False, prompt_cache_disk=False, trunk_decode_q6k=False)
+                   flash_attention='on', ngram_spec=False, prompt_cache_disk=False, trunk_decode_q6k=False)
         cfg['thinking'] = {'off':'low', 'medium':'high', 'xhigh':'max'}.get(cfg['thinking'], cfg['thinking'])
         cfg['draft_max'] = min(cfg['draft_max'], 2)
         if builtin_mtp(model):
@@ -1089,8 +1089,8 @@ def validate_profile(raw, model, *, check_fit=True):
     if model.get('architecture') in NATIVE_LAYERS:
         glimmer_arch = model.get('architecture') == 'muse-glimmer'
         if (cfg['host_experts'] or cfg['gpu_layers'] != NATIVE_LAYERS[model['architecture']]
-                or (glimmer_arch and (cfg['parallel'] != 1 or cfg['kv_pool']))
-                or cfg['kv'] != 'f16' or cfg['flash_attention'] != 'on' or cfg['ngram_spec']
+                or (glimmer_arch and (cfg['parallel'] != 1 or cfg['kv_pool'] or cfg['kv'] != 'f16'))
+                or cfg['flash_attention'] != 'on' or cfg['ngram_spec']
                 or cfg['prompt_cache_disk'] or cfg['trunk_decode_q6k']): fail('full_offload')
     # thinking was a switch before it was a level; a profile saved back then still loads
     if type(cfg['thinking']) is bool: cfg['thinking'] = 'high' if cfg['thinking'] else ('low' if family == NEMO_FAMILY else 'off')
@@ -1341,9 +1341,9 @@ def nemo_twin_bytes(model, meta):
             if not dims or name == 'token_embd.weight':
                 continue
             if name == 'output.weight' and len(dims) >= 2 and dims[0] % 32 == 0 and ttype in (GGML_Q8_0, 30):
-                # Q4_G32 (16 B qs + 2 B fp16 scale per 32) + 4 B radius per row + 8.2 MiB scratch (32768 cands * 8)
+                # Q4_G32 (16 B qs + 2 B fp16 scale per 32) + 4 B radius per row + 1.0 MiB scratch (32768 cands * 8)
                 k, n = dims[0], dims[1]
-                q4hs += n * (k // 32) * 18 + n * 4 + (8 << 20)
+                q4hs += n * (k // 32) * 18 + n * 4 + (1 << 20)
                 continue
             # STRIX_BF16_DECODE_Q6K=1 quantizes 2D BF16 (type 30) and Q8_0 (type 8) dense weights to Q6_K (210 B / 256)
             if ttype in (GGML_Q8_0, 30) and dims[0] % 256 == 0 and len(dims) >= 2 and all(d == 1 for d in dims[2:]):

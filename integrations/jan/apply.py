@@ -1107,6 +1107,30 @@ def brand(keep_data_dir=False):
         scripts['scripts']['build:tauri'] = tauri.replace('yarn build:icon && ', '', 1)
         pkg.write_text(json.dumps(scripts, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
 
+    # Ensure WindowControls (_/□/X) are never tree-shaken out on borderless Windows/Linux builds
+    # when `vite build` runs without TAURI_ENV_PLATFORM set in the environment.
+    vite_cfg = JAN / 'web-app/vite.config.ts'
+    if vite_cfg.is_file():
+        replace_once(vite_cfg,
+                     "      IS_MACOS: JSON.stringify(\n"
+                     "        process.env.TAURI_ENV_PLATFORM?.includes('darwin') ?? false\n"
+                     "      ),\n"
+                     "      IS_WINDOWS: JSON.stringify(\n"
+                     "        process.env.TAURI_ENV_PLATFORM?.includes('windows') ?? false\n"
+                     "      ),\n"
+                     "      IS_LINUX: JSON.stringify(\n"
+                     "        process.env.TAURI_ENV_PLATFORM?.includes('linux') ?? false\n"
+                     "      ),",
+                     "      IS_MACOS: JSON.stringify(\n"
+                     "        (process.env.TAURI_ENV_PLATFORM?.includes('darwin')) ?? (process.platform === 'darwin')\n"
+                     "      ),\n"
+                     "      IS_WINDOWS: JSON.stringify(\n"
+                     "        (process.env.TAURI_ENV_PLATFORM?.includes('windows')) ?? (process.platform === 'win32')\n"
+                     "      ),\n"
+                     "      IS_LINUX: JSON.stringify(\n"
+                     "        (process.env.TAURI_ENV_PLATFORM?.includes('linux')) ?? (process.platform === 'linux')\n"
+                     "      ),")
+
     html = JAN / 'web-app/index.html'
     replace_any_once(html, ['<title>Jan</title>', '<title>Rulith Inference</title>'], f'<title>{NAME}</title>')
     # The splash: index.html shows /images/jan-logo.png (the waving hand) until the app mounts,

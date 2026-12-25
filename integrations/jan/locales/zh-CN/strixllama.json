@@ -319,12 +319,17 @@
       "thinking": "此模型始终会思考，可选择低、高或最高。单次请求可用 reasoning_effort 覆盖此设置。",
       "budgetHelp": "按全部加载到 GPU 并预留余量估算，不是实测峰值。更长的上下文、草稿推理和更大的图像可能需要更多显存。",
       "draftMax": "内置草稿头每步最多起草 2 个词元。",
-      "imageMinTokens": "设为 0 时使用视觉投影模型的默认下限。"
+      "imageMinTokens": "设为 0 时使用视觉投影模型的默认下限。",
+      "kvQ8Help": "q8_0 可将 KV 显存减半；选择 q8_0 时 NemoChonk 将自动回退到稠密 Flash Attention"
     },
     "vram": {
       "title": "预计显存用量",
       "usable": "可用 {{size}}",
       "limit": "可用显存上限",
+      "spare": "剩余 {{size}}",
+      "spareLabel": "剩余",
+      "overLimit": "超出上限 {{size}}",
+      "overLimitLabel": "超出",
       "model": "模型",
       "kv": "KV 缓存",
       "mtp": "MTP",

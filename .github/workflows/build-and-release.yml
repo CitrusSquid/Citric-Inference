@@ -66,7 +66,13 @@ jobs:
 
       - name: Build Windows NSIS installer
         working-directory: src/jan
-        run: yarn build:tauri --bundles nsis
+        env:
+          TAURI_ENV_PLATFORM: windows
+          IS_TAURI: 'true'
+        run: |
+          yarn copy:assets:tauri
+          yarn download:bin
+          yarn tauri build --bundles nsis
 
       - name: Stage release artifacts and generate update manifest
         shell: pwsh

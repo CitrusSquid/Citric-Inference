@@ -142,8 +142,8 @@ export default function ConfigurationView() {
             control={fit?.contexts ? <Choice ariaLabel={tr('config.context.length')} value={String(p.context)} disabled={!fit.contexts.length}
               options={fit.contexts.map(size => ({ value: String(size), label: size.toLocaleString() }))} onChange={value => setField('context', Number(value))} />
               : <NumberField ariaLabel={tr('config.context.length')} value={p.context} onChange={set('context')} min={512} max={Math.min(model?.context || 262144, fullOffload ? 1048576 : 262144)} suffix={tr('units.tokens')} />} />
-          <Row title={tr('config.context.kvType')} description={tr(planned ? 'config.placement' : 'config.context.kvTypeHelp')} info={fullOffload ? undefined : tr('config.context.kvTypeInfo')}
-            control={<Choice ariaLabel={tr('config.context.kvType')} disabled={planned} value={p.kv || 'f16'} onChange={set('kv')}
+          <Row title={tr('config.context.kvType')} description={tr(glimmer ? 'config.placement' : nemo && p.kv === 'q8_0' ? 'config.nemo.kvQ8Help' : 'config.context.kvTypeHelp')} info={fullOffload ? undefined : tr('config.context.kvTypeInfo')}
+            control={<Choice ariaLabel={tr('config.context.kvType')} disabled={glimmer} value={p.kv || 'f16'} onChange={set('kv')}
               options={KV_TYPES.map(k => ({ value: k, label: tr(`config.context.kvTypeOption.${k}`) }))} />} />
           <Row title={tr('config.context.promptCacheDisk')} description={tr('config.context.promptCacheDiskHelp')} info={fullOffload ? undefined : tr('config.context.promptCacheDiskInfo')}
             control={<Switch aria-label={tr('config.context.promptCacheDisk')} disabled={planned} checked={!!p.prompt_cache_disk} onCheckedChange={set('prompt_cache_disk')} />} />
@@ -242,8 +242,12 @@ export default function ConfigurationView() {
 
 function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
   const tr = useTr()
+  const limit = b.usable_vram ?? b.max_vram
   const max = Math.max(b.max_vram || 0, b.total || 0, 1)
-  const over = b.usable_vram != null ? b.total > b.usable_vram : (b.max_vram != null && b.total > b.max_vram)
+  const delta = limit != null ? limit - b.total : null
+  const over = delta != null && delta < 0
+  const spareBytes = delta != null && delta > 0 ? delta : 0
+  const overBytes = delta != null && delta < 0 ? -delta : 0
   const pct = (bytes: number) => `${Math.max(0, Math.min(100, (bytes / max) * 100)).toFixed(2)}%`
   const segments = [
     { key: 'model', label: tr('config.vram.model'), value: b.model, color: 'bg-blue-500' },
@@ -261,6 +265,13 @@ function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
           {b.usable_vram != null && b.usable_vram < (b.max_vram ?? Infinity) && (
             <span className="ml-1.5 opacity-75">({tr('config.vram.usable', { size: gb(b.usable_vram) })})</span>
           )}
+          {delta != null && (
+            <span className={cn('ml-2 font-medium', over ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400')}>
+              {over
+                ? tr('config.vram.overLimit', { size: gb(overBytes) })
+                : tr('config.vram.spare', { size: gb(spareBytes) })}
+            </span>
+          )}
         </span>
       </div>
       <div className="relative h-3 w-full overflow-hidden rounded-full bg-muted">
@@ -269,9 +280,13 @@ function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
             <div key={seg.key} className={cn('h-full transition-all duration-200', seg.color)}
               style={{ width: pct(seg.value) }} title={`${seg.label}: ${gb(seg.value)}`} />
           ))}
+          {over && (
+            <div className="h-full bg-destructive/75 transition-all duration-200"
+              style={{ width: pct(overBytes) }} title={tr('config.vram.overLimit', { size: gb(overBytes) })} />
+          )}
         </div>
         {b.usable_vram != null && b.max_vram != null && b.usable_vram < b.max_vram && (
-          <div aria-hidden className="pointer-events-none absolute inset-y-0 w-px bg-foreground/70"
+          <div aria-hidden className="pointer-events-none absolute inset-y-0 w-0.5 bg-foreground/80"
             style={{ left: pct(b.usable_vram) }} title={`${tr('config.vram.limit')}: ${gb(b.usable_vram)}`} />
         )}
       </div>
@@ -283,6 +298,15 @@ function VramBar({ breakdown: b }: { breakdown: VramBreakdown }) {
             <span className="text-foreground">{gb(seg.value)}</span>
           </span>
         ))}
+        {delta != null && (
+          <span className="inline-flex items-center gap-1.5 tabular-nums">
+            <span aria-hidden className={cn('inline-block size-2 rounded-full', over ? 'bg-destructive' : 'bg-muted-foreground/30')} />
+            <span className={over ? 'font-medium text-destructive' : undefined}>
+              {over ? tr('config.vram.overLimitLabel') : tr('config.vram.spareLabel')}
+            </span>
+            <span className={over ? 'font-medium text-destructive' : 'text-foreground'}>{gb(over ? overBytes : spareBytes)}</span>
+          </span>
+        )}
       </div>
       {b.ngram_host > 0 && (
         <div className="text-[11px] text-muted-foreground tabular-nums">

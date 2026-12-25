@@ -319,12 +319,17 @@
       "thinking": "This model always reasons. Choose Low, High or Maximum. A request can override this setting with reasoning_effort.",
       "budgetHelp": "Estimated full GPU load including headroom, not a measured peak. Longer contexts, drafting and larger images can use more memory.",
       "draftMax": "The built-in head drafts up to two tokens per step.",
-      "imageMinTokens": "Use 0 to keep the projector’s default minimum."
+      "imageMinTokens": "Use 0 to keep the projector’s default minimum.",
+      "kvQ8Help": "q8_0 halves KV memory; NemoChonk falls back to dense flash attention when q8_0 KV is selected"
     },
     "vram": {
       "title": "Estimated GPU memory",
       "usable": "{{size}} usable",
       "limit": "Usable VRAM limit",
+      "spare": "{{size}} spare",
+      "spareLabel": "Spare",
+      "overLimit": "{{size}} over limit",
+      "overLimitLabel": "Over limit",
       "model": "Model",
       "kv": "KV cache",
       "mtp": "MTP",
