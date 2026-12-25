@@ -135,3 +135,63 @@ Gathering the selected cells for the ordinary attention kernel is what worked in
 **Moving past the pinned revision.** Upstream HEAD, ten commits later and none of them benchmarked
 upstream, measured 752.0 t/s against 810.8 on the same config — and does not compile on Windows. The
 pin is deliberate.
+
+## NemoChonk Nano 95B A7B (Tiers 1–3)
+
+Ideas tested specifically on `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL` (native `MXFP4` MoE, `BF16`
+dense + output head) and `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0` on Strix Halo (`gfx1151`). See
+[nemochonk-optimizations.md](nemochonk-optimizations.md) for the winning changes and full numbers.
+
+**EXL3 quantization.** Ruled out in favor of native `MXFP4` GGUF + `Q6_K` dense decode twins, which
+already preserve native expert precision and fit comfortably inside 96 GB (`~69.7 GiB` at `ctx=32k`
+with MTP + vision + compute headroom).
+
+**MTP `draft_max > 2`.** Lowered net throughput compared to `draft_max = 2` (the MTP draft head is
+designed for 1–2 speculative steps max). Hard-capped to `2` in `tools/manager.py` and the UI.
+
+**`STRIX_MMB_MXFP4=1` (MXFP4 WMMA prefill in `mmb.cu`).** Regressed prefill by `-4.6%` to `-6.0%`
+versus the existing INT8 WMMA `NEMO_MMQ_PAIR` path. Kept gated off (`0`).
+
+**Global Cauchy-Schwarz error bound in `Q4HS_HEAD`.** Overflowed the candidate buffer on 100% of
+tokens when applied to NemoChonk's `BF16` output head. Replaced with the statistical bound
+`k_sigma * ||e_r||_2 * ||x||_2 / sqrt(K)` (`SIGMA=6.0`, `MARGIN=10.0`), which skips 99.97% of BF16
+rows on real tokens with `kld = 0.000000` and 0 overflows.
+
+**Tightening `Q4HS_HEAD` `SIGMA` below `6.0`.** Rejected after `STRIX_HEAD_SCREEN_STATS=1` showed
+real tokens already shortlist only `15–67 / 262,144` rows (`0.006%–0.026%`, 0 overflows) at
+`SIGMA=6.0, MARGIN=10.0`. Tightening further has no meaningful speed upside and risks dropping tail
+logits on high-entropy tokens.
+
+**Enabling `q8_0` KV cache inside NemoChonk's sparse attention path.** Crashed with
+`ggml-backend.cpp:348: GGML_ASSERT(buffer) failed` inside `sparse_dec` / `sparse_pre` when
+`type_k == GGML_TYPE_Q8_0` (`NEMO_SPARSE_PREFILL=0 NEMO_SPARSE_DECODE=0` ran cleanly at
+`pp=330.4 t/s, tg=20.07 t/s`). Sparse attention is now guarded to `GGML_TYPE_F16` KV so `-ctk q8_0`
+falls back cleanly to dense flash attention; `F16` KV at `32k` context is only `0.47 GiB` anyway.
+
+**Reordering `build_gdp` (`q, k, v` adjacent + `Q6_K` QKV MMVQ/MMQ fusion).** Valid and clean, but
+neutral under HIP graphs (`pp2k 18.87 -> 18.83 t/s`, `pp8k 16.67 -> 16.61 t/s`).
+
+**`mul_mat_vec_q6_K_i8` with 2 rows per wave (`STRIX_MMVQ_Q6K_I8_ROWS=2`).** Slower than 1 row per
+wave at `ncols = 2, 3` (`pp2k_dec 34.6 vs 34.1 ms`, `pp8k_dec 35.8 vs 35.1 ms`, `sm_dec 33.9 vs
+33.4 ms`). Reverted; `rows_per_wave = 1` with `STRIX_MMVQ_Q6K_I8_MIN_COLS=2` won cleanly.
+
+**Lowering `hc_post_3` to decode (`NEMO_HC_POST3_MIN_T=1`) and `float4`-vectorizing HC kernels
+(`NEMO_HC_POST3_VEC=1`, `NEMO_HC_PRE_VEC=1`).** All three were slower than the existing decode path
+at matched warm clocks (`pp2k_dec 35.1 / 34.9 / 34.8 ms` vs `34.1 ms` for `q6k_i8_c2`). Vectorizing
+`hc_post_3` improved over scalar `hc_post_3` (`35.1 -> 34.9 ms`), but still lost to the default
+path. All three probes were reverted (`dsv4-hc.cu` kept at its pre-Tier-3 patched state).
+
+**`rows_per_block = 8` on fused `MXFP4` `W1` (`STRIX_MMVQ_MOE_R4=7`).** Neutral on decode against
+`rows_per_block = 4` (`STRIX_MMVQ_MOE_R4=3`): `35.0 vs 34.8 ms` (`pp2k`), `36.0 vs 35.9 ms` (`pp8k`),
+`34.8 vs 34.8 ms` (`code`), `34.4 vs 34.4 ms` (`sampled`). Reverted; `STRIX_MMVQ_MOE_R4=3` stays.
+
+**Changing `W2_KM` `NWAVES` from the auto `4/2/1` schedule (`STRIX_W2_KM_NWAVES=2` or `8`).**
+- `NWAVES=2` regressed severely across every workload (`pp2k_dec 38.3 vs 34.8 ms`, `-10%` `tg`).
+- `NWAVES=8` gave a small solo gain (`-0.3 to -0.6 ms`) but was slightly worse when combined with
+  `BATCH=1` (`pp2k_dec 33.8 vs 33.7 ms`, `pp8k_dec 35.1 vs 35.0 ms`) and increased variance on
+  `sampled`. Auto `4/2/1` remains the default; `STRIX_W2_KM_NWAVES` is retained only as an override.
+
+**8-way batched channel loads in `W2_KM` (`STRIX_W2_KM_BATCH=2`) vs 4-way (`BATCH=1`).** Both beat
+unbatched (`BATCH=0`), and 4-way (`BATCH=1`) won overall with lower register pressure and a simpler
+loop (`c_b4_q6k` sum `131.6 ms` vs `c_b8_q6k` sum `131.9 ms`, faster `code`/`sampled` `tg`). Kept
+`BATCH=1` as default (`BATCH=2` remains available as an override).

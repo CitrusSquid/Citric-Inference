@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -75,7 +76,7 @@ static __global__ void __launch_bounds__(256) w2_km_repack_chunk_kernel(
 // Deterministic, zero-atomic, zero-memset decode kernel with exact ReLU^2 zero-skipping.
 // Grid: (6, n_used, T). Each wave owns 128 output rows (32 lanes * 4 rows = 64 B exact L2 sector per active channel).
 // At T=1, 6 * 10 = 60 WGs fill all 40 Strix Halo CUs cleanly.
-template <int NWAVES>
+template <int NWAVES, int BATCH = 0>
 static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
         const uint8_t * __restrict__ w,
         const float * __restrict__ src1,
@@ -101,6 +102,19 @@ static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
     float out_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint32_t L0 = 0x03020100u, L1 = 0x0c080604u;
 
+    auto accum_p = [&](uint32_t p, float hl, float bacc[4]) {
+        const uint32_t n4 = (p & 0x0Fu)
+                          | (((p >> 4)  & 0x0Fu) << 8)
+                          | (((p >> 8)  & 0x0Fu) << 16)
+                          | (((p >> 12) & 0x0Fu) << 24);
+        const uint32_t m4 = __builtin_amdgcn_perm(L1, L0, n4 & 0x07070707u);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float v = __uint_as_float(__float_as_uint((float)((m4 >> (8 * k)) & 0xFFu)) ^ (((n4 >> (8 * k + 3)) & 1u) << 31));
+            bacc[k] = fmaf(v, hl, bacc[k]);
+        }
+    };
+
     for (int kblk = wave; kblk < W2_KM_KBLKS; kblk += NWAVES) {
         const float h_lane = h_row[kblk * 32 + lane];
         uint32_t nz = (uint32_t) __ballot(h_lane != 0.0f);
@@ -109,28 +123,61 @@ static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
         float bacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const uint8_t * kblk_ptr = expert_base + (size_t) kblk * W2_KM_KBLK_BYTES;
         const uint8_t * q_base   = kblk_ptr + W2_KM_M + mb * 64 + lane * 2;
+        const uint32_t sc4       = (BATCH > 0) ? *(const uint32_t *)(kblk_ptr + mb * 128 + lane * 4) : 0u;
 
+        if constexpr (BATCH >= 2) {
+            while (__popc(nz) >= 8) {
+                int l[8];
+                float hl[8];
+                uint32_t p[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    l[i] = __ffs(nz) - 1;
+                    nz &= nz - 1;
+                    hl[i] = __shfl(h_lane, l[i], 32);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    p[i] = *(const uint16_t *)(q_base + (size_t) l[i] * 384);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    accum_p(p[i], hl[i], bacc);
+                }
+            }
+        }
+        if constexpr (BATCH >= 1) {
+            while (__popc(nz) >= 4) {
+                const int l0 = __ffs(nz) - 1; nz &= nz - 1;
+                const int l1 = __ffs(nz) - 1; nz &= nz - 1;
+                const int l2 = __ffs(nz) - 1; nz &= nz - 1;
+                const int l3 = __ffs(nz) - 1; nz &= nz - 1;
+                const float hl0 = __shfl(h_lane, l0, 32);
+                const float hl1 = __shfl(h_lane, l1, 32);
+                const float hl2 = __shfl(h_lane, l2, 32);
+                const float hl3 = __shfl(h_lane, l3, 32);
+                const uint32_t p0 = *(const uint16_t *)(q_base + (size_t) l0 * 384);
+                const uint32_t p1 = *(const uint16_t *)(q_base + (size_t) l1 * 384);
+                const uint32_t p2 = *(const uint16_t *)(q_base + (size_t) l2 * 384);
+                const uint32_t p3 = *(const uint16_t *)(q_base + (size_t) l3 * 384);
+                accum_p(p0, hl0, bacc);
+                accum_p(p1, hl1, bacc);
+                accum_p(p2, hl2, bacc);
+                accum_p(p3, hl3, bacc);
+            }
+        }
         while (nz) {
             const int l = __ffs(nz) - 1;
             nz &= nz - 1;
             const float hl = __shfl(h_lane, l, 32);
             const uint32_t p  = *(const uint16_t *)(q_base + (size_t) l * 384);
-            const uint32_t n4 = (p & 0x0Fu)
-                              | (((p >> 4)  & 0x0Fu) << 8)
-                              | (((p >> 8)  & 0x0Fu) << 16)
-                              | (((p >> 12) & 0x0Fu) << 24);
-            const uint32_t m4 = __builtin_amdgcn_perm(L1, L0, n4 & 0x07070707u);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float v = __uint_as_float(__float_as_uint((float)((m4 >> (8 * k)) & 0xFFu)) ^ (((n4 >> (8 * k + 3)) & 1u) << 31));
-                bacc[k] = fmaf(v, hl, bacc[k]);
-            }
+            accum_p(p, hl, bacc);
         }
 
-        const uint32_t sc4 = *(const uint32_t *)(kblk_ptr + mb * 128 + lane * 4);
+        const uint32_t sc = (BATCH > 0) ? sc4 : *(const uint32_t *)(kblk_ptr + mb * 128 + lane * 4);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            out_acc[k] = fmaf(bacc[k], w2_km_e8m0_half((uint8_t)((sc4 >> (8 * k)) & 0xFFu)), out_acc[k]);
+            out_acc[k] = fmaf(bacc[k], w2_km_e8m0_half((uint8_t)((sc >> (8 * k)) & 0xFFu)), out_acc[k]);
         }
     }
 
@@ -240,18 +287,30 @@ bool ggml_cuda_nemo_w2_km_decode(
     const int64_t d_s1   = (int64_t)(dst->nb[1] / sizeof(float));
     const int64_t d_s2   = (int64_t)(dst->nb[2] / sizeof(float));
 
-    if (T <= 4) {
-        w2_km_decode_kernel<4><<<grid, 128, 0, stream>>>(
-            (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
-            ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
-    } else if (T <= 8) {
-        w2_km_decode_kernel<2><<<grid, 64, 0, stream>>>(
-            (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
-            ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
-    } else {
-        w2_km_decode_kernel<1><<<grid, 32, 0, stream>>>(
-            (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
-            ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
+    static const int force_nw = getenv("STRIX_W2_KM_NWAVES") ? atoi(getenv("STRIX_W2_KM_NWAVES")) : 0;
+    static const int batch_lv = getenv("STRIX_W2_KM_BATCH") ? atoi(getenv("STRIX_W2_KM_BATCH")) : 1;
+    const int nw = (force_nw == 1 || force_nw == 2 || force_nw == 4 || force_nw == 8) ? force_nw : (T <= 4 ? 4 : (T <= 8 ? 2 : 1));
+    auto launch = [&](auto nw_tag) {
+        constexpr int NW = decltype(nw_tag)::value;
+        if (batch_lv >= 2) {
+            w2_km_decode_kernel<NW, 2><<<grid, NW * 32, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
+                ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
+        } else if (batch_lv == 1) {
+            w2_km_decode_kernel<NW, 1><<<grid, NW * 32, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
+                ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
+        } else {
+            w2_km_decode_kernel<NW, 0><<<grid, NW * 32, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
+                ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
+        }
+    };
+    switch (nw) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
     }
     CUDA_CHECK(cudaGetLastError());
     static const bool dbg = getenv("STRIX_W2_KM_CHECK") && atoi(getenv("STRIX_W2_KM_CHECK")) != 0;

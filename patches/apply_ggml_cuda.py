@@ -1704,12 +1704,17 @@ static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_km(
         }
     }
 
+    // Coalesced uint32_t loads for 4 E8M0 scale bytes at a time (I is multiple of 16, row0 multiple of 16).
 #pragma unroll
-    for (int idx = tid; idx < 8 * I; idx += nthreads) {
-        const int i   = idx % I;
-        const int kbx = idx / I;
-        const uint8_t e = *(expert_base + (size_t)(kb0_local + kbx) * 13056ULL + row0 + i);
-        x_df[i * sram_stride + kbx] = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+    for (int idx = tid; idx < 8 * (I / 4); idx += nthreads) {
+        const int i4  = idx % (I / 4);
+        const int kbx = idx / (I / 4);
+        const int i   = i4 * 4;
+        const uint32_t e4 = *(const uint32_t *)(expert_base + (size_t)(kb0_local + kbx) * 13056ULL + row0 + i);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            x_df[(i + b) * sram_stride + kbx] = ggml_cuda_e8m0_to_fp32((uint8_t)((e4 >> (8 * b)) & 0xFFu)) * 0.5f;
+        }
     }
 }
 #endif // defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
@@ -3068,12 +3073,17 @@ static __global__ void mul_mat_vec_q6_K_i8(
 #endif // defined(RDNA3_5)
 }
 
+static int strix_mmvq_q6k_i8_min_cols() {
+    static const int v = getenv("STRIX_MMVQ_Q6K_I8_MIN_COLS") ? atoi(getenv("STRIX_MMVQ_Q6K_I8_MIN_COLS")) : std::max(strix_mmvq_i8_min_cols(), 4);
+    return v;
+}
+
 static bool ggml_cuda_mul_mat_vec_q6_K_i8(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int ncols    = src1->ne[1];
-    const int min_cols = strix_mmvq_i8_min_cols();
+    const int min_cols = strix_mmvq_q6k_i8_min_cols();
     const int cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (min_cols <= 0 || ncols < std::max(min_cols, 4) || ncols > 8 || src0->type != GGML_TYPE_Q6_K || !GGML_CUDA_CC_IS_RDNA3_5(cc) ||
+    if (min_cols <= 0 || ncols < std::max(min_cols, 2) || ncols > 8 || src0->type != GGML_TYPE_Q6_K || !GGML_CUDA_CC_IS_RDNA3_5(cc) ||
             src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
             src1->ne[0] % QK_K != 0 || src1->ne[0] != src0->ne[0]) {
@@ -3099,6 +3109,8 @@ static bool ggml_cuda_mul_mat_vec_q6_K_i8(
     const dim3   block_dims(32, 4, 1);
     const dim3   block_nums((nrows_x + 3)/4, 1, 1);
     switch (ncols) {
+        case 2: mul_mat_vec_q6_K_i8<2><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;
+        case 3: mul_mat_vec_q6_K_i8<3><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;
         case 4: mul_mat_vec_q6_K_i8<4><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;
         case 5: mul_mat_vec_q6_K_i8<5><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;
         case 6: mul_mat_vec_q6_K_i8<6><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;

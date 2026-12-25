@@ -2326,10 +2326,12 @@ def runtime_environment(cfg, model=None):
                 LLAMA_MMB_CACHE='4', LLAMA_MMB_TALL='2', LLAMA_MMB_F32SPLIT='2',
                 STRIX_BF16_DECODE_Q6K='1', STRIX_OUTPUT_DECODE_Q6K='1', LLAMA_TRUNK_DECODE_Q6K='1',
                 STRIX_NEMO_W2_KM='1',
+                STRIX_W2_KM_BATCH='1',
                 STRIX_HEAD_SCREEN_Q4='1',
                 STRIX_HEAD_SCREEN_SIGMA='6.0',
                 STRIX_HEAD_SCREEN_MARGIN='10.0',
                 STRIX_MMVQ_MOE_R4='3',
+                STRIX_MMVQ_Q6K_I8_MIN_COLS='2',
             )
             if cfg.get('parallel', 1) > 1:
                 env['STRIX_MOE_VEC_MAX'] = '6'
