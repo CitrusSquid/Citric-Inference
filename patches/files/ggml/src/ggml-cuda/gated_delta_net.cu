@@ -9,7 +9,7 @@ static __device__ __forceinline__ float gdn_dpp_row_xmask(const float x) {
     return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x160 | mask, 0xf, 0xf, true));
 }
 static __device__ __forceinline__ float gdn_permlanex16_swap(const float x) {
-    return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210, 0xFEDCBA98, true, false));
+    return __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xFEDCBA98, true, true));
 }
 static __device__ __forceinline__ float gdn_warp_reduce_sum32(float x) {
     x += gdn_permlanex16_swap(x);

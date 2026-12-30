@@ -195,3 +195,33 @@ path. All three probes were reverted (`dsv4-hc.cu` kept at its pre-Tier-3 patche
 unbatched (`BATCH=0`), and 4-way (`BATCH=1`) won overall with lower register pressure and a simpler
 loop (`c_b4_q6k` sum `131.6 ms` vs `c_b8_q6k` sum `131.9 ms`, faster `code`/`sampled` `tg`). Kept
 `BATCH=1` as default (`BATCH=2` remains available as an override).
+
+## GUFO v0.45.0 Phase 1 experiments (2026-12-30)
+
+**Setting `GPU_MAX_HW_QUEUES=3` or `4`.** Regressed prefill on both Qwen4-35B-A3B (`Q4_K_M`) and
+NemoChonk Nano (`UD-Q8_K_XL`) in bracketed `llama-bench` (`-p 2048 -n 128 -r 3`): Qwen4
+`2020.7 -> 1952.1 (-2.5%) / 1956.0 (-2.3%) -> 1985.5`, NemoChonk `1213.8 -> 1160.5 (-4.4%) /
+1188.8 (-2.1%)`. Not added to `tools/manager.py`.
+
+**`Q1S_V2` draft head at `K_sketch=1536`.** Cut draft latency `-1.75 ms/pass` (`10.5 -> 8.75 ms`)
+and VRAM `-48 MiB`, but `STRIX_Q1S_CHECK=1` top-1 recall dropped from `16/16` to `13/16` (3 misses)
+and MTP acceptance slipped (`64.9% -> 63.8%` prose, `62.4% -> 60.4%` code). Kept `Q1S_V2` at
+`K_sketch=2048` instead (`16/16` recall, `-32 MiB`, `draft 10.2 -> 8.9 ms`, `+0.23%` prose /
+`+1.26%` code `tg`). `V2 K=3072` was also slower than `V2 K=2048` (`draft 9.6-9.7 ms`, `97 MiB`).
+
+**XOR LDS swizzle (`chunk ^ (row & 7)`) across `mmb.cu` GEMM kernels (`STRIX_MMB_SWZ=1` and `2`).**
+Measured at full clocks (`-p 2048,4096 -n 128 -b 2048 -ub 2048 -r 3`):
+- NemoChonk (`UD-Q8_K_XL`): `0a 1236.0/1170.2 -> swz1 1132.8/1090.4 (-7.1%/-5.7%) -> swz2 1146.2/1093.2 (-6.0%/-5.5%) -> 0b 1201.9/1143.1`
+- Qwen4-35B-A3B (`Q4_K_M`): `0a 2129.4/2028.2 -> swz1 1990.3/1909.0 (-3.2%/-3.5%) -> swz2 1966.1/1897.1 -> 0b 1984.4/1929.5`
+- Gemma 4 26B A4B (`UD-Q4_K_XL`): `0a 2069.5/1885.5 -> swz1 2030.4/1868.9 (-1.1%/-1.1%) -> swz2 2031.6/1875.9 -> 0b 2036.1/1895.5`
+Staging quantized rows via `uint32_t tmp[32]` added register pressure; `swz2` (`glu3` direct swizzle +
+dead `grid16` trim) also trailed `swz0` on Qwen4 and Gemma 4. Reverted all `SWZ` edits from `mmb.cu`.
+
+**Extending `mmb_pad_ld` to `K=3072` and threading `ldx` into routed `glu3` (`STRIX_MMB_GLU_PAD`).**
+- `K=3072` on NemoChonk (`tg ~31.55`): `0a 1284.5/1212.3 -> 1 1197.1/1146.9 -> 0b 1211.6/1153.8` (`-1.2%/-0.6%` even vs cooler `0b`). Dropped `3072`; kept `K=2560` only (`+3.3%/+4.4%` on Qwen3.8-Flash-Next `IQ4_XS`: `205.7/195.1 -> 215.0/208.1 -> 210.6/203.7`).
+- `STRIX_MMB_GLU_PAD` on warm Qwen4 (`K=2048`): `0b 1970.2/1892.6` vs `1 1949.7/1890.4` and `1b 1958.9/1901.8` (flat, `-0.8%/+0.2%`). Reverted all `GLU_PAD`/`ldx` plumbing from `mmb.cu`.
+
+**NemoChonk `batch/ubatch = 4096` vs `2048`.** Regressed prefill on both `llama-bench` and MTP
+`llama-server` (`ctx=32768`, `prose:4096,code:4096`, `n_predict=256`):
+- `llama-bench`: `pp4096 361.2 -> 338.9 (-7.0%) -> 367.3`, `pp8192 357.4 -> 334.3 (-6.7%) -> 359.3` (note: low-clock state, `tg128 ~12.6`).
+- `llama-server` (full clocks, `draft=9.2-9.4 ms`, `dec=100.5-102.0 ms`): `prose pp 335.8 -> 303.2 (-9.8%) -> 336.5`, `code pp 335.3 -> 307.5 (-8.8%) -> 339.4`, and code acceptance dipped `71.0% -> 67.6%`. Kept `batch=2048, ubatch=2048` in `tools/manager.py`.

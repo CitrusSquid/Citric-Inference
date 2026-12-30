@@ -4253,6 +4253,12 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
         CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+#if defined(GGML_USE_HIP)
+        static const bool strix_graph_query_null = !getenv("STRIX_GRAPH_QUERY_NULL") || atoi(getenv("STRIX_GRAPH_QUERY_NULL")) != 0;
+        if (strix_graph_query_null) {
+            (void) hipStreamQuery(nullptr);
+        }
+#endif
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -8615,6 +8621,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+#if defined(GGML_USE_HIP)
+            static const bool strix_graph_query_null = !getenv("STRIX_GRAPH_QUERY_NULL") || atoi(getenv("STRIX_GRAPH_QUERY_NULL")) != 0;
+            if (strix_graph_query_null) {
+                (void) hipStreamQuery(nullptr);
+            }
+#endif
         }
         if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);

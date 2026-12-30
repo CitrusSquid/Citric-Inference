@@ -2342,7 +2342,7 @@ def runtime_environment(cfg, model=None):
                 env.update(
                     STRIX_DRAFT_OUTPUT_IQ4XS='1',
                     STRIX_DRAFT_HEAD_Q1S='1',
-                    STRIX_Q1S_K='3072',
+                    STRIX_Q1S_K='2048',
                 )
         if not bundled_rocm(): env['PATH'] = str(ROCM_BIN) + os.pathsep + os.environ.get('PATH', '')
         return env
@@ -2989,7 +2989,7 @@ def launch(m, cfg, replaced=False):
     # a server left running for days (issue #22): its console log is cut back to the end of the load past 1 GB, its
     # request log keeps its newest two 1 GB files; RULITH_LOG_MAX_MB=0 turns the console cut off
     env['STRIX_LOG_MAX_MB']=os.environ.get('RULITH_LOG_MAX_MB', '1024')
-    banner = (f'[Rulith] runtime={runtime.parent.name}; architecture={m["architecture"]}; '
+    banner = (f'runtime={runtime.parent.name}; architecture={m["architecture"]}; '
               f'draft={command[command.index("--spec-type") + 1]}; vision={cfg["vision"]}; listen={net["host"]}:{net["port"]}\n'
               if m.get('architecture') in NATIVE_LAYERS else
               f'[strixllama] runtime={runtime.parent.name} (HIP/ROCm); LLAMA_MMB_HC16={env["LLAMA_MMB_HC16"]} '

@@ -1802,9 +1802,10 @@ static mmb_cache_entry g_mmb_slots[4] = {{nullptr,nullptr,0,nullptr,0,0},{nullpt
 // STRIX_MMB_PAD=0 keeps them dense.
 static int64_t mmb_pad_ld(const int64_t K) {
     static const bool on = !getenv("STRIX_MMB_PAD") || atoi(getenv("STRIX_MMB_PAD")) != 0;
+    static const bool extra = !getenv("STRIX_MMB_PAD_EXTRA") || atoi(getenv("STRIX_MMB_PAD_EXTRA")) != 0;
     // a row longer than this is a shape mistake (the model's longest is 10240): refuse it rather than index with it
     GGML_ASSERT(K > 0 && K <= (1 << 20));
-    return on && (K * 2) % 4096 == 0 ? K + 64 : 0;
+    return on && ((K * 2) % 4096 == 0 || (extra && K == 2560)) ? K + 64 : 0;
 }
 // row by row into rows of ld elements
 __global__ void mmb_cvt_f32_bf16_ld(const float * __restrict__ x, uint16_t * __restrict__ y, const int64_t K, const int64_t ld) {
