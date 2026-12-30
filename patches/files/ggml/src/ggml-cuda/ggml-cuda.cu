@@ -7386,6 +7386,31 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * attn_out = a1->src[0] == m1 ? a1->src[1] : a1->src[0];
             const ggml_tensor * out_scale = has_os ? cgraph->nodes[i + 6]->src[1] : nullptr;
             ggml_tensor * dst = cgraph->nodes[last];
+            auto pf_mem_ok = [&]() -> bool {
+                auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                    const int64_t a0 = (int64_t) a->data;
+                    const int64_t a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+                    const int64_t b0 = (int64_t) b->data;
+                    const int64_t b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+                    return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
+                };
+                for (int j = i; j < i + n_ops; ++j) {
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor * src = cgraph->nodes[j]->src[s];
+                        if (!src || src->op == GGML_OP_NONE) continue;
+                        bool is_elided = false;
+                        for (int k = i; k < j; ++k) if (cgraph->nodes[k] == src) { is_elided = true; break; }
+                        if (is_elided) continue;
+                        if (overlaps(dst, src)) {
+                            // Kernel is 1-block-per-row and buffers cur_moe+cur_mlp in smem before reading attn_out/writing dst.
+                            const bool exact_alias = (src == cur_moe || src == cur_mlp || src == attn_out) &&
+                                                     (src->data == dst->data);
+                            if (!exact_alias) return false;
+                        }
+                    }
+                }
+                return true;
+            };
             if (eps0 == eps1 && m0->src[0] == n0 && (a0->src[0] == m0 || a0->src[1] == m0) &&
                     n1->src[0] == a0 && m1->src[0] == n1 && (a1->src[0] == m1 || a1->src[1] == m1) &&
                     cur_moe->type == GGML_TYPE_F32 && cur_mlp->type == GGML_TYPE_F32 && attn_out->type == GGML_TYPE_F32 &&
@@ -7397,7 +7422,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     ggml_are_same_shape(cur_moe, cur_mlp) && ggml_are_same_shape(cur_moe, attn_out) &&
                     ggml_are_same_shape(cur_moe, dst) &&
                     ggml_nelements(w_post2) == cur_moe->ne[0] && ggml_nelements(w_post) == cur_moe->ne[0] &&
-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, &last, 1)) {
+                    pf_mem_ok()) {
                 ggml_cuda_op_gemma4_post_ffn(*cuda_ctx, cur_moe, cur_mlp, attn_out, w_post2, w_post, out_scale, dst, eps0);
                 return n_ops - 1;
             }
@@ -8466,6 +8491,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (ggml_cuda_gdn_conv_tail_skip(node)) {
                     continue;
                 }
+                // strixllama: N3b pre-conv CONCATs ([6144]+[6144]+[4608]->[16896]) read directly by conv
+                if (ggml_cuda_gdn_concat3_skip(cgraph, i)) {
+                    continue;
+                }
                 // strixllama: a shared expert product the decode pipeline made (ggml_cuda_mmh_moe_fold_skip)
                 if (ggml_cuda_mmh_moe_fold_skip(node)) {
                     continue;
@@ -9199,16 +9228,70 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
                 ggml_cuda_gdn_conv_match gm;
                 if (ggml_cuda_gdn_conv_match_at_concat(cgraph, i, gm)) {
-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), cgraph->nodes[gm.conv_idx]);
+                    if (gm.split3) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x0), cgraph->nodes[gm.conv_idx]);
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x1), cgraph->nodes[gm.conv_idx]);
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x2), cgraph->nodes[gm.conv_idx]);
+                    } else {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), cgraph->nodes[gm.conv_idx]);
+                    }
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), cgraph->nodes[gm.conv_idx]);
                     ggml_cuda_gdp_layout layout;
                     if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
                             ggml_cuda_gdp_conv_layout(cgraph, gm, layout)) {
-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), layout.v);
+                        if (gm.split3) {
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x0), layout.v);
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x1), layout.v);
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x2), layout.v);
+                        } else {
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), layout.v);
+                        }
                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), layout.v);
                     }
                 }
                 continue;
+            }
+        }
+        static const bool glu_alloc_dep = !getenv("STRIX_GLU_ALLOC_DEP") || atoi(getenv("STRIX_GLU_ALLOC_DEP")) != 0;
+        if (glu_alloc_dep) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * node = cgraph->nodes[i];
+                if (node->op == GGML_OP_MUL_MAT && node->ne[1] <= 4 && i + 2 < cgraph->n_nodes &&
+                        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+                    ggml_tensor * s1 = node->src[1];
+                    if (s1 && s1->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, s1, cgraph->nodes[i + 2]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] <= 8 && i + 3 < cgraph->n_nodes &&
+                        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU }, { i + 3 })) {
+                    if (node->src[1] && node->src[1]->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, node->src[1], cgraph->nodes[i + 3]);
+                    }
+                    if (node->src[2] && node->src[2]->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, node->src[2], cgraph->nodes[i + 3]);
+                    }
+                    i += 3;
+                    continue;
+                }
+                if (node->op == GGML_OP_RMS_NORM && i + 4 < cgraph->n_nodes &&
+                        cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                        cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                        cgraph->nodes[i + 3]->op == GGML_OP_SCALE &&
+                        cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
+                        cgraph->nodes[i + 1]->src[0] == node &&
+                        cgraph->nodes[i + 2]->src[0] == node &&
+                        cgraph->nodes[i + 3]->src[0] == node &&
+                        cgraph->nodes[i + 4]->src[0] == cgraph->nodes[i + 3] &&
+                        node->src[0] && node->src[0]->op != GGML_OP_NONE) {
+                    params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[i + 1]);
+                    params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[i + 2]);
+                    params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[i + 4]);
+                    i += 4;
+                    continue;
+                }
             }
         }
         if (ggml_cuda_shexp_fuse()) {

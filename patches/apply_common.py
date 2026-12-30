@@ -1293,11 +1293,47 @@ static size_t spec_select(const llama_token_data_array & cur_p, const std::vecto
     }
 
     // rejected (so p(x) < q(x)): a draw from max(0, p - q), which is zero at x
+    static const bool fast_q = !getenv("STRIX_SPEC_FAST_Q") || atoi(getenv("STRIX_SPEC_FAST_Q")) != 0;
     double sum = 0.0;
-    for (size_t j = 0; j < cur_p.size; ++j) {
-        const double r = w[j] - spec_q_of(*q, cur_p.data[j].id);
-        w[j] = r > 0.0 ? r : 0.0;
-        sum += w[j];
+    if (fast_q && q->size() > 4) {
+        size_t cap = 16;
+        while (cap < q->size() * 2) {
+            cap <<= 1;
+        }
+        const size_t mask = cap - 1;
+        std::vector<llama_token> ht_id(cap, LLAMA_TOKEN_NULL);
+        std::vector<double>      ht_p (cap, 0.0);
+        for (const auto & e : *q) {
+            size_t slot = ((uint32_t) e.id * 2654435761u) & mask;
+            while (ht_id[slot] != LLAMA_TOKEN_NULL && ht_id[slot] != e.id) {
+                slot = (slot + 1) & mask;
+            }
+            if (ht_id[slot] == LLAMA_TOKEN_NULL) {
+                ht_id[slot] = e.id;
+                ht_p[slot]  = e.p;
+            }
+        }
+        for (size_t j = 0; j < cur_p.size; ++j) {
+            const llama_token id = cur_p.data[j].id;
+            size_t slot = ((uint32_t) id * 2654435761u) & mask;
+            double qj = 0.0;
+            while (ht_id[slot] != LLAMA_TOKEN_NULL) {
+                if (ht_id[slot] == id) {
+                    qj = ht_p[slot];
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            const double r = w[j] - qj;
+            w[j] = r > 0.0 ? r : 0.0;
+            sum += w[j];
+        }
+    } else {
+        for (size_t j = 0; j < cur_p.size; ++j) {
+            const double r = w[j] - spec_q_of(*q, cur_p.data[j].id);
+            w[j] = r > 0.0 ? r : 0.0;
+            sum += w[j];
+        }
     }
     if (!(sum > 0.0)) {
         // p and q equal to rounding: p itself

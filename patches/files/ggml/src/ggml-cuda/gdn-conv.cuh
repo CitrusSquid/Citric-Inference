@@ -12,6 +12,16 @@ struct ggml_cuda_gdn_conv_match {
     bool alias = false;                   // the SiLU's output is x's own memory (the halos are copied first)
     // strixllama: a decode batch - the state copies after the concat (a CPY of its last columns into the cache rows, a
     // rollback slot each) done by the conv's kernel; the concat and the copies dispatch nothing
+    // strixllama: N3b skip the two pre-conv CONCATs ([6144]+[6144]->[12288]+[4608]->[16896]) on NemoChonk
+    bool split3 = false;
+    const ggml_tensor * x0 = nullptr;     // [6144, T]
+    const ggml_tensor * x1 = nullptr;     // [6144, T]
+    const ggml_tensor * x2 = nullptr;     // [4608, T]
+    const ggml_tensor * c0_node = nullptr;
+    const ggml_tensor * qkv_node = nullptr;
+    const ggml_tensor * qkv_reshape = nullptr;
+    int64_t c0 = 0, c1 = 0;               // 6144, 12288
+    int64_t w0 = 0, w1 = 0, w2 = 0;       // 6144, 6144, 4608
     int n_tail = 0;
     float * tail_dst[8] = {};
     int tail_col[8] = {};
@@ -41,6 +51,8 @@ bool ggml_cuda_gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_g
 void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
 // a CPY the conv's kernel does (ggml_cuda_gdn_conv_match::n_tail): skip its dispatch
 bool ggml_cuda_gdn_conv_tail_skip(const ggml_tensor * node);
+// N3b: mark/skip the two pre-conv CONCAT nodes when split3 is active
+bool ggml_cuda_gdn_concat3_skip(const ggml_cgraph * cgraph, int i);
 // forget the marked copies (at the start of a graph's evaluation)
 void ggml_cuda_gdn_conv_tail_reset();
 void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);

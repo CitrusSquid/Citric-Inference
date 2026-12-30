@@ -229,13 +229,13 @@ void ggml_cuda_op_gemma4_triple_rms_norm(ggml_backend_cuda_context & ctx,
 //   out = rms_norm(t, eps) * w_post + attn_out
 //   if (out_scale) out *= *out_scale
 static __global__ void gemma4_post_ffn_f32_kernel(
-        const float * __restrict__ cur_moe,
-        const float * __restrict__ cur_mlp,
-        const float * __restrict__ attn_out,
+        const float * cur_moe,
+        const float * cur_mlp,
+        const float * attn_out,
         const float * __restrict__ w_post2,
         const float * __restrict__ w_post,
         const float * __restrict__ out_scale,
-        float * __restrict__ dst,
+        float * dst,
         int ncols, float eps) {
     extern __shared__ float t_buf[];
     const int row = blockIdx.x;
@@ -263,6 +263,7 @@ static __global__ void gemma4_post_ffn_f32_kernel(
     }
     __syncthreads();
     const float r1 = smem[0];
+    __syncthreads();
 
     float sum2 = 0.0f;
     for (int col = threadIdx.x; col < ncols; col += blockDim.x) {

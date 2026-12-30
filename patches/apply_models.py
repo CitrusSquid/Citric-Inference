@@ -189,6 +189,9 @@ void llm_build_delta_net_base::build_mtp_store_kv(
             ggml_tensor * cur_moe = ggml_mul(ctx0, attn_normed, model.layers[il].ffn_pre_norm_2);
             ggml_tensor * tmp = ggml_scale(ctx0, attn_normed, 1.0f / sqrtf((float) n_embd));
             tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
+            ggml_build_forward_expand(gf, cur_mlp);
+            ggml_build_forward_expand(gf, cur_moe);
+            ggml_build_forward_expand(gf, tmp);
             cb(cur_mlp, "ffn_norm_1", il);
             cb(cur_moe, "ffn_norm_2", il);
 
@@ -207,6 +210,22 @@ void llm_build_delta_net_base::build_mtp_store_kv(
             tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
 ''',
          ''''''),
+        ('''    // lm_head
+    cur = build_lora_mm(model.output, cur, model.output_s);
+''',
+         '''    // lm_head (Q4HS/RaBitQ screen runs before monotonic softcap tanh(x/cap)*cap)
+    cur = build_lora_mm(model.output, cur, model.output_s);
+    {
+        static const bool q4hs_on = !getenv("STRIX_HEAD_SCREEN_Q4") || atoi(getenv("STRIX_HEAD_SCREEN_Q4")) != 0;
+        const ggml_type ot = model.output ? model.output->type : GGML_TYPE_COUNT;
+        const bool ot_ok = ot == GGML_TYPE_Q8_0 || ot == GGML_TYPE_BF16 || ot == GGML_TYPE_Q6_K;
+        if (q4hs_on && model.output_s == nullptr && cur->op == GGML_OP_MUL_MAT && cur->src[0] == model.output &&
+                model.output->ne[1] >= 32768 && (model.output->ne[0] % 32 == 0) && ot_ok &&
+                cur->ne[1] >= 1 && cur->ne[1] <= 8) {
+            cur->op_params[2] = 0x51344853; // GGML_CUDA_HEAD_SCREEN_Q4_MAGIC ('Q4HS')
+        }
+    }
+'''),
     ],
     os.path.join(tree, "src", "models", "models.h"): [
         ('''    // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)

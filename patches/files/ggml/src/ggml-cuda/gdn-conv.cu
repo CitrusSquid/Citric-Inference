@@ -30,6 +30,58 @@ static bool gdn_conv_tail_on() {
     return v > 0 || (v < 0 && ggml_cuda_strix_ab());
 }
 
+// strixllama: STRIX_GDN_CONV_SPLIT3=0 - keep NemoChonk's two pre-conv CONCATs ([6144]+[6144]+[4608]->[16896])
+static bool gdn_conv_split3_on() {
+    static const bool v = !getenv("STRIX_GDN_CONV_SPLIT3") || atoi(getenv("STRIX_GDN_CONV_SPLIT3")) != 0;
+    return v;
+}
+
+// Per-channel source descriptor: either one contiguous [C, T] tensor (p1 == nullptr)
+// or three contiguous [w0/w1/w2, T] tensors (gq, gk, gv) read directly without CONCAT.
+struct gdn_src3 {
+    const float * p0 = nullptr;
+    const float * p1 = nullptr;
+    const float * p2 = nullptr;
+    int c0 = 0, c1 = 0;
+    int w0 = 0, w1 = 0, w2 = 0;
+    int C  = 0;
+};
+
+static gdn_src3 gdn_src3_of(const ggml_cuda_gdn_conv_match & m) {
+    gdn_src3 s;
+    s.C = (int) m.C;
+    if (m.split3) {
+        s.p0 = (const float *) m.x0->data;
+        s.p1 = (const float *) m.x1->data;
+        s.p2 = (const float *) m.x2->data;
+        s.c0 = (int) m.c0;
+        s.c1 = (int) m.c1;
+        s.w0 = (int) m.w0;
+        s.w1 = (int) m.w1;
+        s.w2 = (int) m.w2;
+    } else {
+        s.p0 = (const float *) m.x->data;
+    }
+    return s;
+}
+
+static __device__ __forceinline__ const float * gdn_chan_ptr(const gdn_src3 & s, int c, int & stride) {
+    if (s.p1 == nullptr) {
+        stride = s.C;
+        return s.p0 + c;
+    }
+    if (c < s.c0) {
+        stride = s.w0;
+        return s.p0 + c;
+    }
+    if (c < s.c1) {
+        stride = s.w1;
+        return s.p1 + (c - s.c0);
+    }
+    stride = s.w2;
+    return s.p2 + (c - s.c1);
+}
+
 // the state copies a kernel of the conv does (ggml_cuda_gdn_conv_match::n_tail): slot s gets the concat's columns
 // col[s] .. col[s] + 2 of every channel, laid out as the CPY of that [3, C] view into a contiguous row writes them
 struct gdn_conv_tails {
@@ -47,24 +99,26 @@ static gdn_conv_tails gdn_conv_tails_of(const ggml_cuda_gdn_conv_match & m) {
 
 // a thread's channel, before the kernel writes anything (its output may be x's own memory)
 static __device__ __forceinline__ void gdn_conv_write_tails(const gdn_conv_tails & tl, const float * __restrict__ state,
-        const float * x, const int C, const int c) {
+        const float * xc, const int xs, const int c) {
     for (int s = 0; s < tl.n; ++s) {
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             const int col = tl.col[s] + k;
-            tl.dst[s][c * 3 + k] = col < 3 ? state[c * 3 + col] : x[(size_t) (col - 3) * C + c];
+            tl.dst[s][c * 3 + k] = col < 3 ? state[c * 3 + col] : xc[(size_t) (col - 3) * xs];
         }
     }
 }
 
 // tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
-static __global__ void gdn_concat_tail(const float * __restrict__ state, const float * __restrict__ x, float * __restrict__ out,
+static __global__ void gdn_concat_tail(const float * __restrict__ state, const gdn_src3 src, float * __restrict__ out,
                                        const int C, const int T, const int tail_from, const int row_stride) {
     const int ncols = T + 3 - tail_from;
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (int64_t) C * ncols) return;
     const int c = (int) (idx / ncols), j = tail_from + (int) (idx % ncols);
-    out[(size_t) c * row_stride + j] = (j < 3) ? state[c * 3 + j] : x[(size_t) (j - 3) * C + c];
+    int xs = C;
+    const float * xc = gdn_chan_ptr(src, c, xs);
+    out[(size_t) c * row_stride + j] = (j < 3) ? state[c * 3 + j] : xc[(size_t) (j - 3) * xs];
 }
 
 // strixllama: the three rows of x before each token block but the first, copied before the conv runs. The allocator frees
@@ -72,37 +126,41 @@ static __global__ void gdn_concat_tail(const float * __restrict__ state, const f
 // SiLU then shares: the conv writes the rows it reads. Within a block a channel's rows are read before they are written;
 // a block's first three come from the block before, which may have written them already
 template <int TT>
-static __global__ void __launch_bounds__(256) gdn_conv_halo_kernel(const float * __restrict__ x, float * __restrict__ halo, const int C) {
+static __global__ void __launch_bounds__(256) gdn_conv_halo_kernel(const gdn_src3 src, float * __restrict__ halo, const int C) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int b = blockIdx.y + 1;
+    int xs = C;
+    const float * xc = gdn_chan_ptr(src, c, xs);
 #pragma unroll
-    for (int k = 0; k < 3; ++k) halo[((size_t) (b - 1) * 3 + k) * C + c] = x[(size_t) (b * TT - 3 + k) * C + c];
+    for (int k = 0; k < 3; ++k) halo[((size_t) (b - 1) * 3 + k) * C + c] = xc[(size_t) (b * TT - 3 + k) * xs];
 }
 
 // the window a token block starts with: rows t0 - 3 .. t0 of channel c, the state's before the first token, else x's or
 // (halo, when the conv writes x's memory) their copies
-static __device__ __forceinline__ float gdn_conv_start(const float * __restrict__ state, const float * x,
+static __device__ __forceinline__ float gdn_conv_start(const float * __restrict__ state, const float * xc, const int xs,
         const float * __restrict__ halo, const int C, const int c, const int t0, const int k) {
     const int jp = t0 + k;
     if (jp < 3) return state[c * 3 + jp];
     if (halo != nullptr && k < 3) return halo[((size_t) (blockIdx.y - 1) * 3 + k) * C + c];
-    return x[(size_t) (jp - 3) * C + c];
+    return xc[(size_t) (jp - 3) * xs];
 }
 
 template <bool apply_silu, int TT>
-static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * __restrict__ state, const float * x,
+static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * __restrict__ state, const gdn_src3 src,
         const float * __restrict__ w, float * y, const int C, const int T, const float * __restrict__ halo,
         const gdn_conv_tails tails = {}) {
     const int c  = blockIdx.x * 256 + threadIdx.x;
     const int t0 = blockIdx.y * TT;
     if (c >= C) return;
-    if (tails.n > 0 && blockIdx.y == 0) gdn_conv_write_tails(tails, state, x, C, c);
+    int xs = C;
+    const float * xc = gdn_chan_ptr(src, c, xs);
+    if (tails.n > 0 && blockIdx.y == 0) gdn_conv_write_tails(tails, state, xc, xs, c);
     float wr[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
     float xw[4];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) xw[k] = gdn_conv_start(state, x, halo, C, c, t0, k);
+    for (int k = 0; k < 4; ++k) xw[k] = gdn_conv_start(state, xc, xs, halo, C, c, t0, k);
     const float b = 0.0f;
     const int tend = min(T, t0 + TT);
     for (int t = t0; t < tend; ++t) {
@@ -112,7 +170,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
         sumf += b;
         y[(size_t) t * C + c] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
-        const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f);
+        const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? xc[(size_t) (jp - 3) * xs] : 0.0f);
     }
 }
 
@@ -130,19 +188,21 @@ static __device__ __forceinline__ float gdn_xor_tree(float v) {
 // (token, head): the same operations in the same order. Bitwise only so: the partial sums taken where the channels are,
 // one wave per 32 of them, came out in the same order on paper and differed in the last bit in ~5% of the rows
 template <int TT, int TB, bool gdp = false>
-static __global__ void __launch_bounds__(256) gdn_conv_norm_kernel(const float * __restrict__ state, const float * x,
+static __global__ void __launch_bounds__(256) gdn_conv_norm_kernel(const float * __restrict__ state, const gdn_src3 src,
         const float * __restrict__ w, float * y, const int C, const int T, const int nq, const int ncols, const float eps,
         const float post_scale, const float post_bias, const float * __restrict__ halo, const gdn_conv_tails tails,
         float * keys, float * values) {
     const int c  = blockIdx.x * 256 + threadIdx.x;
     const int t0 = blockIdx.y * TT;
-    if (tails.n > 0 && blockIdx.y == 0) gdn_conv_write_tails(tails, state, x, C, c);
+    int xs = C;
+    const float * xc = gdn_chan_ptr(src, c, xs);
+    if (tails.n > 0 && blockIdx.y == 0) gdn_conv_write_tails(tails, state, xc, xs, c);
     float wr[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
     float xw[4];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) xw[k] = gdn_conv_start(state, x, halo, C, c, t0, k);
+    for (int k = 0; k < 4; ++k) xw[k] = gdn_conv_start(state, xc, xs, halo, C, c, t0, k);
     const float b = 0.0f;
     const int tend = min(T, t0 + TT);
     if ((int) blockIdx.x * 256 >= 2 * nq) {
@@ -161,7 +221,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_norm_kernel(const float *
                 y[(size_t) t * C + c] = val;
             }
             xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
-            const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f);
+            const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? xc[(size_t) (jp - 3) * xs] : 0.0f);
         }
         return;
     }
@@ -179,7 +239,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_norm_kernel(const float *
             const float val = ggml_cuda_op_silu_single(sumf);
             rows[u][threadIdx.x] = val;
             xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
-            const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f);
+            const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? xc[(size_t) (jp - 3) * xs] : 0.0f);
         }
         __syncthreads();
         // rms_rows_f32<false, false, true>'s row, verbatim but for where x and dst are
@@ -295,8 +355,79 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     // while written. Measured 10-12 at 8K and 2K tokens: on x's block in most layers before the state rows were kept, on
     // nothing since
     const bool alias = su->data != nullptr && su->data == x->data && ggml_nbytes(su) == ggml_nbytes(x);
-    if ((gdn_conv_overlap(su, x) && !alias) || gdn_conv_overlap(su, st)) return false;
-    m.alias = alias;
+    // N3b: detect two pre-conv CONCATs ([6144]+[6144]->[12288]+[4608]->[16896]) so conv reads gq, gk, gv directly.
+    m.split3 = false;
+    m.x0 = m.x1 = m.x2 = m.c0_node = m.qkv_node = m.qkv_reshape = nullptr;
+    m.c0 = m.c1 = m.w0 = m.w1 = m.w2 = 0;
+    if (gdn_conv_split3_on() && C == 16896) {
+        const ggml_tensor * qkv = x;
+        const ggml_tensor * rsh = nullptr;
+        if (tr->src[0] && tr->src[0]->op == GGML_OP_RESHAPE && tr->src[0]->view_src == qkv &&
+                !(tr->src[0]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            rsh = tr->src[0];
+        } else if (qkv->op == GGML_OP_RESHAPE && qkv->view_src != nullptr && ggml_is_contiguous(qkv) &&
+                !(qkv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            rsh = qkv;
+            qkv = qkv->view_src;
+        }
+        if (qkv->op == GGML_OP_CONCAT && ggml_get_op_params_i32(qkv, 0) == 0 &&
+                qkv->type == GGML_TYPE_F32 && qkv->ne[0] == 16896 && qkv->ne[1] == T &&
+                qkv->ne[2] == 1 && qkv->ne[3] == 1 && ggml_is_contiguous(qkv) &&
+                !(qkv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            const ggml_tensor * c0n = qkv->src[0];
+            const ggml_tensor * x2  = qkv->src[1];
+            if (c0n && x2 && c0n->op == GGML_OP_CONCAT && ggml_get_op_params_i32(c0n, 0) == 0 &&
+                    c0n->type == GGML_TYPE_F32 && c0n->ne[0] == 12288 && c0n->ne[1] == T &&
+                    c0n->ne[2] == 1 && c0n->ne[3] == 1 && ggml_is_contiguous(c0n) &&
+                    !(c0n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const ggml_tensor * x0 = c0n->src[0];
+                const ggml_tensor * x1 = c0n->src[1];
+                const bool ok_in = x0 && x1 &&
+                    x0->type == GGML_TYPE_F32 && x1->type == GGML_TYPE_F32 && x2->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(x0) && ggml_is_contiguous(x1) && ggml_is_contiguous(x2) &&
+                    x0->ne[1] == T && x1->ne[1] == T && x2->ne[1] == T &&
+                    x0->ne[2] == 1 && x1->ne[2] == 1 && x2->ne[2] == 1 &&
+                    x0->ne[3] == 1 && x1->ne[3] == 1 && x2->ne[3] == 1 &&
+                    x0->ne[0] == 3072 && x1->ne[0] == 9216 && x2->ne[0] == 4608;
+                const bool ov_ok = ok_in && !gdn_conv_overlap(su, x0) && !gdn_conv_overlap(su, x1) && !gdn_conv_overlap(su, x2);
+                if (ov_ok) {
+                    // Verify c0n, qkv, (and rsh) have no unexpected consumers anywhere in the graph.
+                    bool single_ok = true;
+                    int u_c0 = 0;
+                    const int scan_lo = std::max(0, i - 24);
+                    for (int n = scan_lo; n < cgraph->n_nodes && single_ok; ++n) {
+                        const ggml_tensor * t = cgraph->nodes[n];
+                        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+                            const ggml_tensor * sr = t->src[s];
+                            if (sr == c0n) { if (t != qkv) single_ok = false; else u_c0++; }
+                            if (sr == qkv && t != rsh && t != tr) single_ok = false;
+                            if (rsh && sr == rsh && t != tr) single_ok = false;
+                        }
+                        if (t->view_src == c0n) single_ok = false;
+                        if (t->view_src == qkv && t != rsh && t != tr) single_ok = false;
+                        if (rsh && t->view_src == rsh && t != tr) single_ok = false;
+                    }
+                    if (single_ok && u_c0 == 1) {
+                        m.split3      = true;
+                        m.x0          = x0;
+                        m.x1          = x1;
+                        m.x2          = x2;
+                        m.c0_node     = c0n;
+                        m.qkv_node    = qkv;
+                        m.qkv_reshape = rsh;
+                        m.c0          = 3072;
+                        m.c1          = 12288;
+                        m.w0          = 3072;
+                        m.w1          = 9216;
+                        m.w2          = 4608;
+                    }
+                }
+            }
+        }
+    }
+    if (!m.split3 && ((gdn_conv_overlap(su, x) && !alias) || gdn_conv_overlap(su, st))) return false;
+    if (m.split3 && gdn_conv_overlap(su, st)) return false;
+    m.alias = m.split3 ? false : alias;
     m.concat_idx = i; m.conv_idx = conv; m.x = x; m.state = st; m.concat = cc; m.w = w; m.conv_out = cgraph->nodes[conv + 1];
     m.C = C; m.T = T; m.tail_from = tail_from; m.silu = true;
     // a decode batch: the copies of the tail into the cache rows, each a [3, C] view of the concat to a contiguous row
@@ -396,20 +527,54 @@ bool ggml_cuda_gdp_conv_layout(const ggml_cgraph * graph, const ggml_cuda_gdn_co
     return out.eps == ggml_get_op_params_f32(nodes[6], 0) && out.scale == ggml_get_op_params_f32(nodes[7], 0);
 }
 
+bool ggml_cuda_gdn_concat3_skip(const ggml_cgraph * cgraph, int i) {
+    if (!gdn_conv_split3_on()) return false;
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_CONCAT || node->type != GGML_TYPE_F32 ||
+            ggml_get_op_params_i32(node, 0) != 0 ||
+            (node->ne[0] != 12288 && node->ne[0] != 16896) ||
+            node->ne[2] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    const int hi = std::min(cgraph->n_nodes, i + 16);
+    for (int k = i + 1; k < hi; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op != GGML_OP_CONCAT || t->ne[1] != 16896) continue;
+        ggml_cuda_gdn_conv_match gm;
+        if (gdn_conv_check(cgraph, k, gm) && gm.split3 && (gm.c0_node == node || gm.qkv_node == node)) {
+            ggml_cuda_gdp_layout layout;
+            if (ggml_cuda_gdp_conv_layout(cgraph, gm, layout)) {
+                for (const auto * dst : {layout.q, layout.k, layout.v}) {
+                    if (gdn_conv_overlap(dst, gm.x0) || gdn_conv_overlap(dst, gm.x1) || gdn_conv_overlap(dst, gm.x2)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_cuda_gdp_conv_run(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const ggml_cuda_gdp_layout & out) {
     for (const auto * dst : {out.q, out.k, out.v}) {
-        if (gdn_conv_overlap(dst, m.x) || gdn_conv_overlap(dst, m.state) || gdn_conv_overlap(dst, m.w)) {
+        if (m.split3) {
+            if (gdn_conv_overlap(dst, m.x0) || gdn_conv_overlap(dst, m.x1) || gdn_conv_overlap(dst, m.x2) ||
+                    gdn_conv_overlap(dst, m.state) || gdn_conv_overlap(dst, m.w)) {
+                return false;
+            }
+        } else if (gdn_conv_overlap(dst, m.x) || gdn_conv_overlap(dst, m.state) || gdn_conv_overlap(dst, m.w)) {
             return false;
         }
     }
     if (gdn_conv_overlap(out.q, out.k) || gdn_conv_overlap(out.q, out.v) || gdn_conv_overlap(out.k, out.v)) {
         return false;
     }
-    static const int logged = fprintf(stderr, "NEMO_GDP_LAYOUT conv + norms + padding\n");
+    static const int logged = fprintf(stderr, "NEMO_GDP_LAYOUT conv + norms + padding (split3=%d)\n", (int) m.split3);
     GGML_UNUSED(logged);
     const dim3 grid(16896/256, (m.T + 127)/128);
     gdn_conv_norm_kernel<128, 8, true><<<grid, 256, 0, ctx.stream()>>>(
-            (const float *) m.state->data, (const float *) m.x->data, (const float *) m.w->data,
+            (const float *) m.state->data, gdn_src3_of(m), (const float *) m.w->data,
             (float *) out.q->data, 16896, (int) m.T, 6144, 128, out.eps, out.scale, 0.0f, nullptr,
             gdn_conv_tails_of(m), (float *) out.k->data, (float *) out.v->data);
     CUDA_CHECK(cudaGetLastError());
@@ -507,7 +672,7 @@ void ggml_cuda_gdn_conv_norm_run(ggml_backend_cuda_context & ctx, const ggml_cud
     const float * halo = nullptr;
     if ((m.alias || gdn_conv_force_halo()) && grid.y > 1) {
         halo_buf.alloc((size_t) (grid.y - 1) * 3 * m.C);
-        gdn_conv_halo_kernel<TT><<<dim3(grid.x, grid.y - 1), 256, 0, ctx.stream()>>>((const float *) m.x->data, halo_buf.get(), (int) m.C);
+        gdn_conv_halo_kernel<TT><<<dim3(grid.x, grid.y - 1), 256, 0, ctx.stream()>>>(gdn_src3_of(m), halo_buf.get(), (int) m.C);
         CUDA_CHECK(cudaGetLastError());
         halo = halo_buf.get();
     }
@@ -521,7 +686,7 @@ void ggml_cuda_gdn_conv_norm_run(ggml_backend_cuda_context & ctx, const ggml_cud
     if (do_check) {
         ry.alloc(ny); rq.alloc(nqk); rk.alloc(nqk);
         gdn_conv_direct_kernel<true, 128><<<grid, 256, 0, ctx.stream()>>>(
-            (const float *) m.state->data, (const float *) m.x->data, (const float *) m.w->data, ry.get(), (int) m.C, (int) m.T, halo);
+            (const float *) m.state->data, gdn_src3_of(m), (const float *) m.w->data, ry.get(), (int) m.C, (int) m.T, halo);
         for (int r = 0; r < 2; ++r) {
             ggml_tensor xv = *(r ? n.vk : n.vq); xv.data = (char *) ry.get() + xv.view_offs;
             ggml_tensor dv = *(r ? n.k : n.q);   dv.data = r ? rk.get() : rq.get();
@@ -533,7 +698,7 @@ void ggml_cuda_gdn_conv_norm_run(ggml_backend_cuda_context & ctx, const ggml_cud
     // a decode batch: rounds of one token, the kernel's code a fraction of the eight-token round's (it is fetched anew at
     // every launch between the large products); the same per-row operations
     auto kernel = m.T <= 8 ? gdn_conv_norm_kernel<TT, 1> : gdn_conv_norm_kernel<TT, TB>;
-    kernel<<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+    kernel<<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, gdn_src3_of(m),
         (const float *) m.w->data, y, (int) m.C, (int) m.T, (int) n.nq, 128, n.eps, n.scale, n.bias, halo, gdn_conv_tails_of(m), nullptr, nullptr);
     CUDA_CHECK(cudaGetLastError());
     ggml_cuda_gdn_qk_from(n.gdn, y, y + n.nq, 128, m.C, m.C * m.T);
@@ -584,7 +749,7 @@ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_c
     const int ncols = (int) (m.T + 3 - m.tail_from);
     if (ncols <= 0) return;
     const int64_t n = m.C * ncols;
-    gdn_concat_tail<<<(unsigned) ((n + 255) / 256), 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+    gdn_concat_tail<<<(unsigned) ((n + 255) / 256), 256, 0, ctx.stream()>>>((const float *) m.state->data, gdn_src3_of(m),
         (float *) m.concat->data, (int) m.C, (int) m.T, (int) m.tail_from, (int) (m.concat->nb[1] / sizeof(float)));
     CUDA_CHECK(cudaGetLastError());
 }
@@ -595,10 +760,10 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
     ggml_cuda_pool_alloc<float> halo(ctx.pool());
     if ((m.alias || gdn_conv_force_halo()) && grid.y > 1) {
         halo.alloc((size_t) (grid.y - 1) * 3 * m.C);
-        gdn_conv_halo_kernel<TT><<<dim3(grid.x, grid.y - 1), 256, 0, ctx.stream()>>>((const float *) m.x->data, halo.get(), (int) m.C);
+        gdn_conv_halo_kernel<TT><<<dim3(grid.x, grid.y - 1), 256, 0, ctx.stream()>>>(gdn_src3_of(m), halo.get(), (int) m.C);
         CUDA_CHECK(cudaGetLastError());
     }
-    gdn_conv_direct_kernel<true, TT><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+    gdn_conv_direct_kernel<true, TT><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, gdn_src3_of(m),
         (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, (m.alias || gdn_conv_force_halo()) && grid.y > 1 ? halo.get() : nullptr,
         gdn_conv_tails_of(m));
     CUDA_CHECK(cudaGetLastError());

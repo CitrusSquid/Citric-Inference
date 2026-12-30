@@ -225,3 +225,28 @@ dead `grid16` trim) also trailed `swz0` on Qwen4 and Gemma 4. Reverted all `SWZ`
 `llama-server` (`ctx=32768`, `prose:4096,code:4096`, `n_predict=256`):
 - `llama-bench`: `pp4096 361.2 -> 338.9 (-7.0%) -> 367.3`, `pp8192 357.4 -> 334.3 (-6.7%) -> 359.3` (note: low-clock state, `tg128 ~12.6`).
 - `llama-server` (full clocks, `draft=9.2-9.4 ms`, `dec=100.5-102.0 ms`): `prose pp 335.8 -> 303.2 (-9.8%) -> 336.5`, `code pp 335.3 -> 307.5 (-8.8%) -> 339.4`, and code acceptance dipped `71.0% -> 67.6%`. Kept `batch=2048, ubatch=2048` in `tools/manager.py`.
+
+## Tier 1 + Tier 2 overnight experiments (2026-12-31, locked clocks)
+
+Note: these runs were executed under Windows lock-screen clock capping (`LockApp.exe`, AC plugged in, ~2.1× slower MCLK / ~3.3× slower SCLK than Turbo). All comparisons used tight `base0 -> cand -> base1` brackets; entries marked "Turbo re-check" should be re-measured on unlocked Turbo clocks before dismissing permanently.
+
+**`STRIX_FA_WMMA_512=1` / `2` and `STRIX_MMVQ_MOE_R4=2` (Stage 0).** Neither beat defaults; kept off.
+
+**`rb2` / `rb3` FWHT RaBitQ `lm_head` screening (`head-screen-q4.cu`, `margin=10.0, sigma=6.0`).** Residual RMS (`0.186` for `rb3`, `0.343` for `rb2` × `sigma_w`) is ~3.5–6× larger than `Q4_G32` (`~0.055 × sigma_w`), shortlisting `41K–260K` rows and overflowing `Q4HS_MAX_CAND=32768`, forcing a full exact fallback scan on top of the RaBitQ scan:
+- `gemma4` (`Q4_0`): `off 29.26` vs `rb3 25.61 (-12.5%, ovf=1, DIFF)` vs `rb2 26.60 (-9.1%, ovf=1, DIFF)`.
+- `medgemma` (`Q8_0`): `q4 19.32` vs `rb3 17.98 (-6.9%, ovf=1)` vs `rb2 18.24 (-5.6%, ovf=1)` (exact).
+- `nemo` (`BF16`): `q4 15.23` vs `rb3 14.44 (-5.2%, ovf=1)` vs `rb2 13.22 (-13.2%, ovf=1)` (exact).
+Reverted permanently; exact `Q4_G32` `Q4HS` remains enabled for `Q8_0`, `BF16`, and `Q6_K` (`Q4_0` stays unscreened).
+
+**`K2`: `Q1S_V2` (`K_sketch=1024`) draft head on `gemma4-assistant` (`q1s-head.cu`).** Gemma 4's draft head (`134 MiB` at `Q4_0`/`IQ4_XS`, `K=1024`) has 3× less bandwidth headroom than NemoChonk's `Q8_0` head (`K=3072`), so the 33 MiB sketch + fill + 2048-row rescore kernels did not beat the native/twin path at locked clocks:
+- `medgemma` MTP (`Q8_0` draft vs `IQ4_XS` twin): `draft 12.40/12.30 -> 14.70 ms (+2.35 ms, +19.0% slower; min 12.00/11.90 -> 14.00 ms)`, `tg 28.21/28.88 -> 27.94 t/s (-2.1%)`, target greedy text `EXACT MATCH`.
+- `gemma4` MTP (`Q4_0` draft): `draft 12.20(sd=1.50)/11.25(sd=0.62) -> 11.10(sd=0.47) ms (min 11.00/8.70 -> 10.60 ms)`, neutral/noise, target greedy text `EXACT MATCH`.
+Reverted (`q1s-head.cu`, `gemma4-assistant.cpp`, `llama-model.cpp`). **Turbo re-check note:** unlocked Turbo has ~1.57× more ALU-to-bandwidth headroom (3.3× SCLK vs 2.1× MCLK), so `Q1S_V2` on `Q4_0` draft could be revisited on Turbo clocks if desired.
+
+**`K4`: Shared KV storage for Gemma 4 26B-A4B (`llama-kv-cache.cpp`, `gemma4.cpp:258-274`).** Gemma 4 26B-A4B has `shared_kv_layers=0`, and K (weighted `attn_k_norm + RoPE`) and V (unweighted `rms_norm`, no RoPE) are mathematically asymmetric and cannot share KV cache tensors.
+
+**`K5`: WMMA `lightning-indexer`.** Already implemented in the baseline tree.
+
+**`K6`: Split-KV in `qsa.cu` for NemoChonk decode.** `nemochonk.cpp:501,507` dispatches `ggml_flash_attn_ext_gather` for decode (`n_tokens < 128`); `qsa3_attn<16>` is prefill-only (`n_tokens >= 128`, already launching `>= 32` workgroups). Not applicable to NemoChonk decode.
+
+**Gemma 4 26B trailing-layer token crop (`shared_kv_layers=0`).** Not applicable when no layers share KV.

@@ -142,7 +142,99 @@ __device__ __forceinline__ float q4hs_dot_bf16_row(
     return q4hs_wave_sum(sum);
 }
 
-template <bool IS_BF16>
+__device__ __forceinline__ float q4hs_dot_q6_k_row(
+        const block_q6_K * __restrict__ row_w,
+        const float * __restrict__ x,
+        int n_blocks_k,
+        int lane) {
+    float sum = 0.0f;
+    for (int b = lane; b < n_blocks_k; b += 32) {
+        const block_q6_K * blk = row_w + b;
+        const float d = __half2float(*(const half *) &blk->d);
+        const float * xb = x + b * 256;
+        float bsum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const uint8_t * ql = blk->ql + c * 64;
+            const uint8_t * qh = blk->qh + c * 32;
+            const int8_t  * sc = blk->scales + c * 8;
+            const float   * xc = xb + c * 128;
+#pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                const int is = l >> 4;
+                const int q1 = (int)((ql[l +  0] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                const int q2 = (int)((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                const int q3 = (int)((ql[l +  0] >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                const int q4 = (int)((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                bsum = fmaf((float) sc[is + 0] * (float) q1, xc[l +  0], bsum);
+                bsum = fmaf((float) sc[is + 2] * (float) q2, xc[l + 32], bsum);
+                bsum = fmaf((float) sc[is + 4] * (float) q3, xc[l + 64], bsum);
+                bsum = fmaf((float) sc[is + 6] * (float) q4, xc[l + 96], bsum);
+            }
+        }
+        sum = fmaf(d, bsum, sum);
+    }
+    return q4hs_wave_sum(sum);
+}
+
+// WT: 0 = Q8_0, 1 = BF16, 2 = Q6_K
+template <int WT>
+__device__ __forceinline__ float q4hs_dot_row(
+        const void * __restrict__ w_raw,
+        int row,
+        const float * __restrict__ xt,
+        int n_groups,
+        int K,
+        int lane) {
+    if constexpr (WT == 1) {
+        return q4hs_dot_bf16_row((const uint16_t *) w_raw + (size_t) row * (size_t) K, xt, K, lane);
+    } else if constexpr (WT == 2) {
+        const int nk = K / 256;
+        return q4hs_dot_q6_k_row((const block_q6_K *) w_raw + (size_t) row * (size_t) nk, xt, nk, lane);
+    } else {
+        return q4hs_dot_q8_0_row((const block_q8_0 *) w_raw + (size_t) row * (size_t) n_groups, xt, n_groups, lane);
+    }
+}
+
+template <int WT>
+__device__ __forceinline__ void q4hs_load_group32(
+        const void * __restrict__ w_raw,
+        int r, int g, int n_groups,
+        float wf[32]) {
+    if constexpr (WT == 1) {
+        const uint16_t * gw = (const uint16_t *) w_raw + ((size_t) r * (size_t) n_groups + g) * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) wf[j] = q4hs_bf16_to_f32(gw[j]);
+    } else if constexpr (WT == 2) {
+        const int nk = n_groups >> 3;
+        const int kb = g >> 3;
+        const int sg = g & 7;
+        const int c  = sg >> 2;
+        const int s  = sg & 3;
+        const block_q6_K * blk = (const block_q6_K *) w_raw + (size_t) r * (size_t) nk + kb;
+        const float d = __half2float(*(const half *) &blk->d);
+        const uint8_t * ql = blk->ql + c * 64 + ((s & 1) ? 32 : 0);
+        const uint8_t * qh = blk->qh + c * 32;
+        const int8_t  * sc = blk->scales + c * 8;
+        const int qh_sh = s * 2;
+        const bool hi_nib = (s >= 2);
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            const int low = hi_nib ? (ql[l] >> 4) : (ql[l] & 0xFu);
+            const int q = (int)(low | (((qh[l] >> qh_sh) & 3u) << 4)) - 32;
+            wf[l] = d * (float) sc[(s * 2) + (l >> 4)] * (float) q;
+        }
+    } else {
+        const block_q8_0 * row_w = (const block_q8_0 *) w_raw + (size_t) r * (size_t) n_groups;
+        block_q8_0 blk;
+        memcpy(&blk, row_w + g, sizeof(block_q8_0));
+        const float d = __half2float(*(const half *) &blk.d);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) wf[j] = d * (float) blk.qs[j];
+    }
+}
+
+template <int WT>
 static __global__ void __launch_bounds__(256) q4hs_build_kernel(
         const void * __restrict__ w_raw,
         uint8_t * __restrict__ d_qs,
@@ -160,25 +252,10 @@ static __global__ void __launch_bounds__(256) q4hs_build_kernel(
     float err2 = 0.0f;
     for (int g = lane; g < n_groups; g += 32) {
         float wf[32];
+        q4hs_load_group32<WT>(w_raw, r, g, n_groups, wf);
         float amax = 0.0f;
-        if constexpr (IS_BF16) {
-            const uint16_t * gw = (const uint16_t *) w_raw + ((size_t) r * (size_t) n_groups + g) * 32;
 #pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                wf[j] = q4hs_bf16_to_f32(gw[j]);
-                amax = fmaxf(amax, fabsf(wf[j]));
-            }
-        } else {
-            const block_q8_0 * row_w = (const block_q8_0 *) w_raw + (size_t) r * (size_t) n_groups;
-            block_q8_0 blk;
-            memcpy(&blk, row_w + g, sizeof(block_q8_0));
-            const float d = __half2float(*(const half *) &blk.d);
-#pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                wf[j] = d * (float) blk.qs[j];
-                amax = fmaxf(amax, fabsf(wf[j]));
-            }
-        }
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(wf[j]));
 
         float s = (amax > 0.0f) ? (amax / 7.5f) : 0.0f;
         if (s > 0.0f) {
@@ -436,7 +513,7 @@ static __global__ void __launch_bounds__(256) q4hs_filter_kernel(
 }
 
 // Pass 3a: exact dot product on shortlisted survivors only (if count[t] <= Q4HS_MAX_CAND).
-template <bool IS_BF16>
+template <int WT>
 static __global__ void __launch_bounds__(256) q4hs_rescore_kernel(
         const void * __restrict__ w_raw,
         const float * __restrict__ x,
@@ -456,19 +533,14 @@ static __global__ void __launch_bounds__(256) q4hs_rescore_kernel(
     const int row = d_cands[(size_t) t * Q4HS_MAX_CAND + cid];
     if (row < 0 || row >= N) return;
 
-    float sum;
-    if constexpr (IS_BF16) {
-        sum = q4hs_dot_bf16_row((const uint16_t *) w_raw + (size_t) row * (size_t) K, x + (size_t) t * (size_t) K, K, lane);
-    } else {
-        sum = q4hs_dot_q8_0_row((const block_q8_0 *) w_raw + (size_t) row * (size_t) n_groups, x + (size_t) t * (size_t) K, n_groups, lane);
-    }
+    const float sum = q4hs_dot_row<WT>(w_raw, row, x + (size_t) t * (size_t) K, n_groups, K, lane);
     if (lane == 0) {
         dst[(size_t) t * (size_t) N + row] = sum;
     }
 }
 
 // Pass 3b: HIP-graph-safe fallback exact dot product across all N rows if count[t] > Q4HS_MAX_CAND.
-template <bool IS_BF16>
+template <int WT>
 static __global__ void __launch_bounds__(256) q4hs_rescore_fallback_kernel(
         const void * __restrict__ w_raw,
         const float * __restrict__ x,
@@ -483,12 +555,7 @@ static __global__ void __launch_bounds__(256) q4hs_rescore_fallback_kernel(
     const int row  = (int) blockIdx.x * 8 + wave;
     if (row >= N) return;
 
-    float sum;
-    if constexpr (IS_BF16) {
-        sum = q4hs_dot_bf16_row((const uint16_t *) w_raw + (size_t) row * (size_t) K, x + (size_t) t * (size_t) K, K, lane);
-    } else {
-        sum = q4hs_dot_q8_0_row((const block_q8_0 *) w_raw + (size_t) row * (size_t) n_groups, x + (size_t) t * (size_t) K, n_groups, lane);
-    }
+    const float sum = q4hs_dot_row<WT>(w_raw, row, x + (size_t) t * (size_t) K, n_groups, K, lane);
     if (lane == 0) {
         dst[(size_t) t * (size_t) N + row] = sum;
     }
@@ -503,11 +570,12 @@ bool ggml_cuda_head_screen_q4_enabled() {
 
 void ggml_cuda_head_screen_q4_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
     if (!ggml_cuda_head_screen_q4_enabled() || !w || !w->data) return;
-    if ((w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_BF16) || w->op != GGML_OP_NONE) return;
+    if ((w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q6_K) || w->op != GGML_OP_NONE) return;
     if (w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) return;
     const int K = (int) w->ne[0];
     const int N = (int) w->ne[1];
     if (K % 32 != 0 || N < 32768) return;
+    if (w->type == GGML_TYPE_Q6_K && (K % 256 != 0)) return;
 
     {
         std::lock_guard<std::mutex> lock(g_q4hs_mutex);
@@ -538,9 +606,11 @@ void ggml_cuda_head_screen_q4_prepare(ggml_backend_cuda_context & ctx, const ggm
 
     const int64_t t0 = ggml_time_us();
     if (w->type == GGML_TYPE_BF16) {
-        q4hs_build_kernel<true><<<(N + 7) / 8, 256, 0, ctx.stream()>>>(w->data, e.d_qs, e.d_sc, e.d_rad, N, n_groups);
+        q4hs_build_kernel<1><<<(N + 7) / 8, 256, 0, ctx.stream()>>>(w->data, e.d_qs, e.d_sc, e.d_rad, N, n_groups);
+    } else if (w->type == GGML_TYPE_Q6_K) {
+        q4hs_build_kernel<2><<<(N + 7) / 8, 256, 0, ctx.stream()>>>(w->data, e.d_qs, e.d_sc, e.d_rad, N, n_groups);
     } else {
-        q4hs_build_kernel<false><<<(N + 7) / 8, 256, 0, ctx.stream()>>>(w->data, e.d_qs, e.d_sc, e.d_rad, N, n_groups);
+        q4hs_build_kernel<0><<<(N + 7) / 8, 256, 0, ctx.stream()>>>(w->data, e.d_qs, e.d_sc, e.d_rad, N, n_groups);
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -560,7 +630,7 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
                                       const ggml_tensor * src1,
                                       ggml_tensor * dst) {
     if (!ggml_cuda_head_screen_q4_enabled() || !src0 || !src1 || !dst) return false;
-    if ((src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_BF16) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if ((src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_Q6_K) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     const int T = (int) src1->ne[1];
     if (T < 1 || T > Q4HS_MAX_T || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
@@ -593,11 +663,14 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
     }
     q4hs_filter_kernel<<<dim3((e.N + 255) / 256, T), 256, 0, stream>>>(out, e.d_rad, e.d_xnorm, e.d_max_lb, e.d_count, e.d_cands, e.N, margin);
     if (src0->type == GGML_TYPE_BF16) {
-        q4hs_rescore_kernel<true><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
-        q4hs_rescore_fallback_kernel<true><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_kernel<1><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_fallback_kernel<1><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
+    } else if (src0->type == GGML_TYPE_Q6_K) {
+        q4hs_rescore_kernel<2><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_fallback_kernel<2><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
     } else {
-        q4hs_rescore_kernel<false><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
-        q4hs_rescore_fallback_kernel<false><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_kernel<0><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_fallback_kernel<0><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
     }
     CUDA_CHECK(cudaGetLastError());
 
