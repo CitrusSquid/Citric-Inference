@@ -2041,4 +2041,53 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(env['LLAMA_TRUNK_DECODE_Q6K'], '1')
         self.assertEqual(env['STRIX_DRAFT_OUTPUT_IQ4XS'], '1')
 
+    def test_stale_pid_reused_by_protected_process_clears_state_and_allows_stop(self):
+        log = self.root / 'logs' / 'ended.log'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text('slot release: id 0 | stop processing\n', encoding='utf-8')
+        ident = {'pid': 7936, 'exe': str(m.RUNTIME.resolve()), 'birth': 12345}
+        m.atomic_json(m.DATA / 'process.json', {'identity': ident, 'model_path': 'm.gguf', 'log': str(log), 'adopted': False})
+        with patch.object(m, 'ROOT', self.root), patch.object(m, 'process_identity', side_effect=m.ManagerError('owner_unknown')):
+            st = m.status()
+            self.assertEqual(st['status'], 'stopped')
+            self.assertNotIn('identity', st)
+            self.assertEqual(m.handle('stop', {}), {'status': 'stopped'})
+        saved = m.read_json(m.DATA / 'process.json', {})
+        self.assertNotIn('identity', saved)
+        self.assertEqual(saved.get('last_log'), str(log))
+
+    def test_stop_server_clears_state_when_pid_lost_before_terminate(self):
+        ident = {'pid': 7936, 'exe': str(m.RUNTIME.resolve()), 'birth': 12345}
+        log = self.root / 'logs' / 'race.log'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text('', encoding='utf-8')
+        rec = {'identity': ident, 'model_path': 'm.gguf', 'log': str(log), 'adopted': False}
+        m.atomic_json(m.DATA / 'process.json', rec)
+        for code in ('identity_changed', 'owner_unknown'):
+            m.atomic_json(m.DATA / 'process.json', rec)
+            with patch.object(m, 'ROOT', self.root), patch.object(m, 'process_identity', side_effect=[ident, m.ManagerError(code)]):
+                self.assertEqual(m.handle('stop', {}), {'status': 'stopped'})
+            self.assertNotIn('identity', m.read_json(m.DATA / 'process.json', {}))
+
+    def test_dl_alive_returns_false_on_owner_unknown(self):
+        jobdir = m.DATA / 'downloads' / 'job1'
+        jobdir.mkdir(parents=True, exist_ok=True)
+        m.atomic_json(jobdir / 'worker.json', {'pid': 7936, 'exe': sys.executable, 'birth': 1})
+        with patch.object(m, 'process_identity', side_effect=m.ManagerError('owner_unknown')):
+            self.assertFalse(m.dl_alive(jobdir))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process identity')
+    def test_process_identity_returns_none_when_access_denied_for_other_exe(self):
+        from unittest.mock import Mock
+        fake_kernel32 = Mock()
+        fake_kernel32.OpenProcess.return_value = 0
+        with patch.object(m.ctypes, 'WinDLL', return_value=fake_kernel32), \
+             patch.object(m.ctypes, 'get_last_error', return_value=5):
+            with patch.object(m, '_pid_exe_name', return_value='AggregatorHost.exe'):
+                self.assertIsNone(m.process_identity(7936))
+            with patch.object(m, '_pid_exe_name', return_value='llama-server.exe'):
+                with self.assertRaises(m.ManagerError) as caught:
+                    m.process_identity(7936)
+                self.assertEqual(caught.exception.code, 'owner_unknown')
+
 if __name__=='__main__':unittest.main()

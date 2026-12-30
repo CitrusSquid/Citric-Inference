@@ -2537,6 +2537,51 @@ def commit_bytes():
     return ms.ullTotalPageFile, ms.ullAvailPageFile
 
 
+def _iter_processes():
+    """Yield (pid, exe_basename) from a Windows process snapshot without opening process handles."""
+    class Entry(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('pid', wintypes.DWORD),
+                    ('heap', ctypes.c_size_t), ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('parent', wintypes.DWORD), ('priority', wintypes.LONG), ('flags', wintypes.DWORD),
+                    ('exe', wintypes.WCHAR * 260)]
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snapshot = wintypes.HANDLE(k.CreateToolhelp32Snapshot(2, 0))
+    if snapshot.value == wintypes.HANDLE(-1).value: fail('owner_unknown')
+    try:
+        row = Entry()
+        row.size = ctypes.sizeof(row)
+        present = k.Process32FirstW(snapshot, ctypes.byref(row))
+        while present:
+            yield row.pid, row.exe
+            present = k.Process32NextW(snapshot, ctypes.byref(row))
+        if ctypes.get_last_error() != 18: fail('owner_unknown')
+    finally:
+        k.CloseHandle(snapshot)
+
+
+def _pid_exe_name(pid):
+    """Best-effort executable basename for `pid` from the process snapshot, or None if absent."""
+    try:
+        target = int(pid)
+        for row_pid, exe in _iter_processes():
+            if row_pid == target:
+                return exe
+    except (ManagerError, OSError, ValueError):
+        pass
+    return None
+
+
+def _matches_identity(ident):
+    """Whether `ident` still names the live process on that PID; treat unreadable/reused PIDs as gone."""
+    try:
+        return process_identity(ident['pid'], expected=ident) == ident
+    except ManagerError as exc:
+        if exc.code != 'owner_unknown':
+            raise
+        return False
+
+
 def process_identity(pid, terminate=False, expected=None, exe_name='llama-server.exe'):
     """Hold the same process handle while checking identity and terminating it."""
     if os.name != 'nt': fail('windows_only')
@@ -2550,16 +2595,29 @@ def process_identity(pid, terminate=False, expected=None, exe_name='llama-server
     k.WaitForSingleObject.argtypes = [wintypes.HANDLE,wintypes.DWORD]
     handle = k.OpenProcess(0x1000 | 0x100000 | (1 if terminate else 0), False, int(pid))
     if not handle:
-        if ctypes.get_last_error() == 87:
+        err = ctypes.get_last_error()
+        if err == 87:
             return None
+        if err == 5:
+            # PID reused by a protected/system process (e.g. AggregatorHost.exe) means the old process is gone.
+            live_exe = _pid_exe_name(pid)
+            expected_exe = Path(expected['exe']).name.lower() if expected and expected.get('exe') else exe_name.lower()
+            if live_exe is None or live_exe.lower() != expected_exe:
+                return None
         fail('owner_unknown')
     try:
         if k.WaitForSingleObject(handle,0)==0:
             return None
         buf, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
-        if not k.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)): fail('owner_unknown')
+        if not k.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)):
+            if k.WaitForSingleObject(handle,0)==0:
+                return None
+            fail('owner_unknown')
         times = [wintypes.FILETIME() for _ in range(4)]
-        if not k.GetProcessTimes(handle,*[ctypes.byref(t) for t in times]): fail('owner_unknown')
+        if not k.GetProcessTimes(handle,*[ctypes.byref(t) for t in times]):
+            if k.WaitForSingleObject(handle,0)==0:
+                return None
+            fail('owner_unknown')
         birth = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
         result = {'pid':int(pid), 'exe':str(Path(buf.value).resolve()), 'birth':birth}
         if terminate:
@@ -2625,7 +2683,7 @@ def listener_matches(record):
         state,addr,port,_,_,pid = struct.unpack_from('<6I',buf,4+24*i)
         if (state == 2 and pid == ident['pid'] and socket.ntohs(port & 65535) == record['port']
                 and socket.inet_ntoa(struct.pack('<I',addr)) in (ANY_ADDRESS,record.get('host',LOOPBACK))):
-            return process_identity(pid) == ident
+            return _matches_identity(ident)
     return False
 
 
@@ -2695,40 +2753,23 @@ def apply_live(s, m, cfg):
 
 def discover():
     """Enumerate candidate servers without reading any process command line."""
-    class Entry(ctypes.Structure):
-        _fields_=[('size',wintypes.DWORD),('usage',wintypes.DWORD),('pid',wintypes.DWORD),
-                  ('heap',ctypes.c_size_t),('module',wintypes.DWORD),('threads',wintypes.DWORD),
-                  ('parent',wintypes.DWORD),('priority',wintypes.LONG),('flags',wintypes.DWORD),
-                  ('exe',wintypes.WCHAR*260)]
-    k=ctypes.WinDLL('kernel32',use_last_error=True)
-    k.CreateToolhelp32Snapshot.restype=wintypes.HANDLE
-    snapshot=wintypes.HANDLE(k.CreateToolhelp32Snapshot(2,0))
-    if snapshot.value==wintypes.HANDLE(-1).value: fail('owner_unknown')
-    try:
-        row=Entry()
-        row.size=ctypes.sizeof(row)
-        present=k.Process32FirstW(snapshot,ctypes.byref(row))
-        result=[]
-        while present:
-            if row.exe.lower()=='llama-server.exe':
-                try:
-                    ident=process_identity(row.pid)
-                except ManagerError:
-                    result.append({'ProcessId':row.pid,'ExecutablePath':None})
-                else:
-                    if ident:
-                        result.append({'ProcessId':row.pid,'ExecutablePath':ident['exe']})
-            present=k.Process32NextW(snapshot,ctypes.byref(row))
-        if ctypes.get_last_error()!=18: fail('owner_unknown')
-        return result
-    finally:
-        k.CloseHandle(snapshot)
+    result = []
+    for pid, exe in _iter_processes():
+        if exe.lower() == 'llama-server.exe':
+            try:
+                ident = process_identity(pid)
+            except ManagerError:
+                result.append({'ProcessId': pid, 'ExecutablePath': None})
+            else:
+                if ident:
+                    result.append({'ProcessId': pid, 'ExecutablePath': ident['exe']})
+    return result
 
 
 def state():
     saved = read_json(DATA / 'process.json', {})
     ident = saved.get('identity')
-    if ident and managed_runtime(ident.get('exe')) and process_identity(ident['pid']) == ident: return saved
+    if ident and managed_runtime(ident.get('exe')) and _matches_identity(ident): return saved
     if ident and saved.get('adopted') is False and saved.get('log'):
         # A process this manager started is gone without a stop. Record why, once, so the page can
         # say what happened instead of silently going back to "not loaded".
@@ -3042,7 +3083,11 @@ def stop_server(s=None):
                         fail('persist_failed')
                 except (OSError, ValueError, TypeError):
                     fail('persist_failed')
-        process_identity(s['identity']['pid'], True, s['identity'])
+        try:
+            process_identity(s['identity']['pid'], True, s['identity'])
+        except ManagerError as exc:
+            if exc.code not in ('identity_changed', 'owner_unknown'):
+                raise
         atomic_json(DATA / 'process.json', {'last_log': s.get('log', '')})
     elif 'exited' in s:
         atomic_json(DATA / 'process.json', {'last_log': s.get('last_log', '')})
@@ -3211,7 +3256,7 @@ def dl_repo(data):
 def dl_alive(jobdir):
     w = read_json(jobdir / 'worker.json', None)
     if not w or os.name != 'nt': return False
-    return process_identity(w['pid']) == w
+    return _matches_identity(w)
 
 
 def dl_view(jobdir):
