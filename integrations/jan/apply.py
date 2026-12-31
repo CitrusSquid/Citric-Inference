@@ -42,7 +42,7 @@ JAN = Path(ARGS[0]).resolve() if ARGS else ROOT / 'src/jan'
 # browser preview uses (fixtures.ts, imported only by development builds).
 UI_FILES = ('StrixLlamaPage.tsx', 'ModelsView.tsx', 'DownloadsView.tsx', 'ConfigurationView.tsx', 'LogsView.tsx', 'Welcome.tsx',
             'ModelState.tsx', 'Sidebar.tsx', 'StrixLlamaSync.tsx', 'parts.tsx', 'store.ts', 'status.ts',
-            'attachments.ts', 'compact.ts', 'dates.ts', 'pictures.ts', 'downloads.ts', 'fixtures.ts', 'tray.ts', 'strixllama.css', 'rulith-theme.css')
+            'attachments.ts', 'compact.ts', 'dates.ts', 'pictures.ts', 'downloads.ts', 'externalLinks.ts', 'fixtures.ts', 'tray.ts', 'strixllama.css', 'rulith-theme.css')
 # NSIS setup hooks (Tauri's bundle.windows.nsis.installerHooks), run before the files are laid down
 NSIS_HOOKS = r"""Var LegacyDir
 Var MovedFrom
@@ -533,8 +533,27 @@ def desktop_tray():
                 if let Err(ref error) = tray { log::error!("Could not create the tray: {error}"); }
                 let visible = tray.is_err() || !desktop_tray::start_hidden();
                 let config = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window config");
+                let nav_app = app.handle().clone();
                 tauri::WebviewWindowBuilder::from_config(app, config)?
-                    .visible(visible).focused(visible).build()?;
+                    .visible(visible)
+                    .focused(visible)
+                    .on_navigation(move |url| {
+                        let scheme = url.scheme();
+                        let is_internal = scheme == "tauri"
+                            || scheme == "about"
+                            || scheme == "blob"
+                            || (matches!(scheme, "http" | "https")
+                                && matches!(url.host_str(), Some("tauri.localhost" | "localhost" | "127.0.0.1")));
+                        if is_internal {
+                            return true;
+                        }
+                        if matches!(scheme, "http" | "https" | "mailto") {
+                            let _ = tauri_plugin_opener::OpenerExt::opener(&nav_app)
+                                .open_url(url.as_str(), None::<&str>);
+                        }
+                        false
+                    })
+                    .build()?;
             }
             #[cfg(all(not(windows), feature = "desktop"))]
             if option_env!("ENABLE_SYSTEM_TRAY_ICON")''')
@@ -810,6 +829,7 @@ def main():
     brand_text()
     desktop_lifecycle()
     desktop_tray()
+    security_hardening()
     # Jan's own llama.cpp engine is not loaded at all. Left in, its extension downloads a Vulkan
     # backend on first start (llamacpp-b9967-win-vulkan..., seen in the download tray), starts an
     # embedding server, and registers the provider the picker then has to filter out. Everything
@@ -1998,6 +2018,692 @@ def web_tools():
                  "                {!effectiveAgentMode && hasJanBrowserMCPConfig && modelSupportsBrowser && (\n",
                  "                {/* strixllama: Jan's browser extension runs through MCP, which this build does not set up */}\n"
                  "                {false && !effectiveAgentMode && hasJanBrowserMCPConfig && modelSupportsBrowser && (\n")
+
+
+def security_hardening():
+    """Backport Jan v0.8.8 security fixes onto the v0.8.4 base.
+
+    Covers:
+      - External link sanitization and WebView navigation guard
+      - Windows untrusted search path fix (CVE-2026-150785)
+      - Thread ID and assistant ID path-traversal validation
+      - Filesystem command scoping within Jan's data folder and dangling-symlink rejection
+    """
+    # --- A. External links & WebView navigation hardening ---
+    for cap_name in ('default.json', 'desktop.json'):
+        cap_path = JAN / 'src-tauri/capabilities' / cap_name
+        cap = json.loads(cap_path.read_text(encoding='utf-8'))
+        changed = False
+        for perm in cap.get('permissions', []):
+            if isinstance(perm, dict) and perm.get('identifier') == 'opener:allow-open-url':
+                allow = perm.setdefault('allow', [])
+                for url in ('http://*', 'mailto:*'):
+                    if not any(isinstance(e, dict) and e.get('url') == url for e in allow):
+                        allow.append({'url': url})
+                        changed = True
+        if changed:
+            cap_path.write_text(json.dumps(cap, indent=2, ensure_ascii=False) + '\n',
+                                encoding='utf-8', newline='\n')
+
+    lib = JAN / 'src-tauri/src/lib.rs'
+    if '.on_navigation(' not in lib.read_text(encoding='utf-8'):
+        replace_once(
+            lib,
+            """                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .visible(visible).focused(visible).build()?;""",
+            """                let nav_app = app.handle().clone();
+                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .visible(visible)
+                    .focused(visible)
+                    .on_navigation(move |url| {
+                        let scheme = url.scheme();
+                        let is_internal = scheme == "tauri"
+                            || scheme == "about"
+                            || scheme == "blob"
+                            || (matches!(scheme, "http" | "https")
+                                && matches!(url.host_str(), Some("tauri.localhost" | "localhost" | "127.0.0.1")));
+                        if is_internal {
+                            return true;
+                        }
+                        if matches!(scheme, "http" | "https" | "mailto") {
+                            let _ = tauri_plugin_opener::OpenerExt::opener(&nav_app)
+                                .open_url(url.as_str(), None::<&str>);
+                        }
+                        false
+                    })
+                    .build()?;""",
+        )
+
+    md = JAN / 'web-app/src/containers/RenderMarkdown.tsx'
+    replace_once(
+        md,
+        "import { MarkdownTable } from '@/components/MarkdownTable'\n",
+        "import { MarkdownTable } from '@/components/MarkdownTable'\n"
+        "import { isFragmentHref, openSafeExternalUrl, safeExternalHref } from '@/components/strixllama/externalLinks'\n",
+    )
+    replace_once(
+        md,
+        "      return <a {...props}>{children}</a>\n",
+        """      if (isFragmentHref(href)) {
+        return <a {...props}>{children}</a>
+      }
+      const safeHref = safeExternalHref(href)
+      if (!safeHref) {
+        return <span className={aClass}>{children}</span>
+      }
+      return (
+        <a
+          {...props}
+          href={safeHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            props.onClick?.(e)
+            if (!e.defaultPrevented) {
+              e.preventDefault()
+              openSafeExternalUrl(safeHref)
+            }
+          }}
+        >
+          {children}
+        </a>
+      )\n""",
+    )
+
+    updater_dialog = JAN / 'web-app/src/containers/dialogs/AppUpdater.tsx'
+    replace_once(
+        updater_dialog,
+        """                    components={{
+                      a: ({ ...props }) => (
+                        <a
+                          {...props}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        />
+                      ),
+                      h2: ({ ...props }) => (""",
+        """                    components={{
+                      h2: ({ ...props }) => (""",
+    )
+
+    web_chip = JAN / 'web-app/src/components/WebCitationChip.tsx'
+    replace_once(
+        web_chip,
+        "import { cn } from '@/lib/utils'\n",
+        "import { cn } from '@/lib/utils'\n"
+        "import { openSafeExternalUrl, safeHttpHref } from '@/components/strixllama/externalLinks'\n",
+    )
+    replace_once(
+        web_chip,
+        """    const host = hostOf(url)
+    const favicon = citation?.favicon || faviconOf(host)
+    return (
+      <HoverCard openDelay={80} closeDelay={120}>
+        <HoverCardTrigger asChild>
+          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="mx-0.5 inline-flex translate-y-[-0.15em] align-baseline no-underline"
+            title={citation?.title || url}
+          >
+            <img
+              src={favicon}
+              alt=""
+              className="inline-block size-3.5 rounded-full border border-border/60 bg-white object-contain hover:ring-2 hover:ring-primary/40"
+            />
+          </a>
+        </HoverCardTrigger>""",
+        """    const safeUrl = safeHttpHref(url)
+    const host = hostOf(url)
+    const favicon = citation?.favicon || faviconOf(host)
+    return (
+      <HoverCard openDelay={80} closeDelay={120}>
+        <HoverCardTrigger asChild>
+          {safeUrl ? (
+            <a
+              href={safeUrl}
+              target="_blank"
+              rel="noreferrer noopener"
+              onClick={(e) => {
+                e.preventDefault()
+                openSafeExternalUrl(safeUrl)
+              }}
+              className="mx-0.5 inline-flex translate-y-[-0.15em] align-baseline no-underline"
+              title={citation?.title || safeUrl}
+            >
+              <img
+                src={favicon}
+                alt=""
+                className="inline-block size-3.5 rounded-full border border-border/60 bg-white object-contain hover:ring-2 hover:ring-primary/40"
+              />
+            </a>
+          ) : (
+            <span
+              className="mx-0.5 inline-flex translate-y-[-0.15em] align-baseline"
+              title={citation?.title || url}
+            >
+              <img
+                src={favicon}
+                alt=""
+                className="inline-block size-3.5 rounded-full border border-border/60 bg-white object-contain"
+              />
+            </span>
+          )}
+        </HoverCardTrigger>""",
+    )
+    replace_once(
+        web_chip,
+        """          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer noopener"
+            className={cn('block truncate font-medium hover:underline')}
+          >
+            {citation?.title || host}
+          </a>""",
+        """          {safeUrl ? (
+            <a
+              href={safeUrl}
+              target="_blank"
+              rel="noreferrer noopener"
+              onClick={(e) => {
+                e.preventDefault()
+                openSafeExternalUrl(safeUrl)
+              }}
+              className={cn('block truncate font-medium hover:underline')}
+            >
+              {citation?.title || host}
+            </a>
+          ) : (
+            <span className={cn('block truncate font-medium')}>
+              {citation?.title || host}
+            </span>
+          )}""",
+    )
+
+    citations = JAN / 'web-app/src/components/Citations.tsx'
+    replace_once(
+        citations,
+        "import { cn } from '@/lib/utils'\n",
+        "import { cn } from '@/lib/utils'\n"
+        "import { openSafeExternalUrl, safeHttpHref } from '@/components/strixllama/externalLinks'\n",
+    )
+    replace_once(
+        citations,
+        """const WebCitationItem = memo(({ c }: { c: WebCitation }) => {
+  const [expanded, setExpanded] = useState(false)
+  let host = ''""",
+        """const WebCitationItem = memo(({ c }: { c: WebCitation }) => {
+  const [expanded, setExpanded] = useState(false)
+  const safeUrl = safeHttpHref(c.url)
+  let host = ''""",
+    )
+    replace_once(
+        citations,
+        """        <a
+          href={c.url}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="truncate font-medium hover:underline"
+          title={c.url}
+        >
+          {c.title || host}
+        </a>""",
+        """        {safeUrl ? (
+          <a
+            href={safeUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            onClick={(e) => {
+              e.preventDefault()
+              openSafeExternalUrl(safeUrl)
+            }}
+            className="truncate font-medium hover:underline"
+            title={safeUrl}
+          >
+            {c.title || host}
+          </a>
+        ) : (
+          <span className="truncate font-medium" title={c.url}>
+            {c.title || host}
+          </span>
+        )}""",
+    )
+
+    # --- B. Windows untrusted search path fix (CVE-2026-150785) ---
+    util_sys = JAN / 'src-tauri/utils/src/system.rs'
+    replace_once(
+        util_sys,
+        "    #[test]\n    fn is_flatpak_returns_bool() {",
+        """    #[cfg(windows)]
+    #[test]
+    fn windows_system_binary_resolves_absolute_system32_path() {
+        let p = windows_system_binary(r"System32\\taskkill.exe");
+        assert!(p.is_absolute(), "expected absolute path, got {p:?}");
+        assert!(p.ends_with(r"System32\\taskkill.exe"), "unexpected suffix: {p:?}");
+    }
+
+    #[test]
+    fn is_flatpak_returns_bool() {""",
+    )
+    if 'pub fn windows_system_binary' not in util_sys.read_text(encoding='utf-8'):
+        helper = '''/// Resolve a Windows system executable relative to SystemRoot/WINDIR so bare names
+/// cannot be hijacked via PATH or the application directory (CVE-2026-150785).
+#[cfg(windows)]
+pub fn windows_system_binary(relative: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\\Windows"));
+    root.join(relative)
+}
+
+'''
+        replace_once(util_sys, '#[cfg(test)]\nmod tests {', helper + '#[cfg(test)]\nmod tests {')
+
+    sys_cmds = JAN / 'src-tauri/src/core/system/commands.rs'
+    replace_once(
+        sys_cmds,
+        """    let program = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };""",
+        """    #[cfg(windows)]
+    let program = jan_utils::windows_system_binary("explorer.exe");
+    #[cfg(not(windows))]
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };""",
+    )
+    replace_once(
+        sys_cmds,
+        """    let (program, arg): (&str, std::ffi::OsString) = if cfg!(target_os = "windows") {
+        // Normalize extended-length paths (\\\\?\\...) for explorer compatibility.
+        let mut path_str = path.to_string_lossy().into_owned();
+        if let Some(stripped) = path_str.strip_prefix(r"\\\\?\\UNC\\") {
+            path_str = format!(r"\\\\{}", stripped);
+        } else if let Some(stripped) = path_str.strip_prefix(r"\\\\?\\") {
+            path_str = stripped.to_string();
+        }
+        ("explorer", path_str.into())
+    } else if cfg!(target_os = "macos") {
+        ("open", path.into())
+    } else {
+        ("xdg-open", path.into())
+    };""",
+        """    #[cfg(windows)]
+    let (program, arg): (PathBuf, std::ffi::OsString) = {
+        // Normalize extended-length paths (\\\\?\\...) for explorer compatibility.
+        let mut path_str = path.to_string_lossy().into_owned();
+        if let Some(stripped) = path_str.strip_prefix(r"\\\\?\\UNC\\") {
+            path_str = format!(r"\\\\{}", stripped);
+        } else if let Some(stripped) = path_str.strip_prefix(r"\\\\?\\") {
+            path_str = stripped.to_string();
+        }
+        (jan_utils::windows_system_binary("explorer.exe"), path_str.into())
+    };
+    #[cfg(not(windows))]
+    let (program, arg): (&str, std::ffi::OsString) = if cfg!(target_os = "macos") {
+        ("open", path.into())
+    } else {
+        ("xdg-open", path.into())
+    };""",
+    )
+    replace_once(
+        sys_cmds,
+        """            let output = std::process::Command::new("setx")
+                .arg(key)
+                .arg(value)
+                .output()
+                .map_err(|e| e.to_string())?;""",
+        """            #[cfg(windows)]
+            let output = std::process::Command::new(jan_utils::windows_system_binary(r"System32\\setx.exe"))
+                .arg(key)
+                .arg(value)
+                .output()
+                .map_err(|e| e.to_string())?;
+            #[cfg(not(windows))]
+            let output = std::process::Command::new("setx")
+                .arg(key)
+                .arg(value)
+                .output()
+                .map_err(|e| e.to_string())?;""",
+    )
+    replace_once(
+        sys_cmds,
+        """    let which_cmd = if cfg!(windows) { "where" } else { "which" };
+    let mut cmd = std::process::Command::new(which_cmd);""",
+        """    #[cfg(windows)]
+    let mut cmd = std::process::Command::new(jan_utils::windows_system_binary(r"System32\\where.exe"));
+    #[cfg(not(windows))]
+    let mut cmd = std::process::Command::new("which");""",
+    )
+    replace_once(
+        sys_cmds,
+        """            let _ = std::process::Command::new("reg")
+                .args(["delete", "HKCU\\\\Environment", "/v", key, "/f"])
+                .output();""",
+        """            #[cfg(windows)]
+            let _ = std::process::Command::new(jan_utils::windows_system_binary(r"System32\\reg.exe"))
+                .args(["delete", "HKCU\\\\Environment", "/v", key, "/f"])
+                .output();
+            #[cfg(not(windows))]
+            let _ = std::process::Command::new("reg")
+                .args(["delete", "HKCU\\\\Environment", "/v", key, "/f"])
+                .output();""",
+    )
+    for old_ps, new_ps in (
+        ('let mut cmd = Command::new("powershell");',
+         'let mut cmd = Command::new(jan_utils::windows_system_binary(r"System32\\WindowsPowerShell\\v1.0\\powershell.exe"));'),
+        ('let mut cmd_write = Command::new("powershell");',
+         'let mut cmd_write = Command::new(jan_utils::windows_system_binary(r"System32\\WindowsPowerShell\\v1.0\\powershell.exe"));'),
+    ):
+        text = sys_cmds.read_text(encoding='utf-8')
+        if old_ps in text:
+            sys_cmds.write_text(text.replace(old_ps, new_ps), encoding='utf-8', newline='\n')
+
+    setup_rs = JAN / 'src-tauri/src/core/setup.rs'
+    replace_once(
+        setup_rs,
+        """            let which_cmd = if cfg!(windows) { "where" } else { "which" };
+            let mut cmd = std::process::Command::new(which_cmd);""",
+        """            #[cfg(windows)]
+            let mut cmd = std::process::Command::new(jan_utils::windows_system_binary(r"System32\\where.exe"));
+            #[cfg(not(windows))]
+            let mut cmd = std::process::Command::new("which");""",
+    )
+
+    mcp_helpers = JAN / 'src-tauri/src/core/mcp/helpers.rs'
+    replace_once(
+        mcp_helpers,
+        '    let mut cmd = Command::new("taskkill");',
+        '    let mut cmd = Command::new(jan_utils::windows_system_binary(r"System32\\taskkill.exe"));',
+    )
+
+    net_rs = JAN / 'src-tauri/utils/src/network.rs'
+    replace_once(
+        net_rs,
+        '    let mut cmd = Command::new("netstat");',
+        '    let mut cmd = Command::new(crate::system::windows_system_binary(r"System32\\netstat.exe"));',
+    )
+    replace_once(
+        net_rs,
+        '                    let mut tasklist_cmd = Command::new("tasklist");',
+        '                    let mut tasklist_cmd = Command::new(crate::system::windows_system_binary(r"System32\\tasklist.exe"));',
+    )
+    text = net_rs.read_text(encoding='utf-8')
+    old_wmic = '    let mut cmd = Command::new("wmic");'
+    new_wmic = '    let mut cmd = Command::new(crate::system::windows_system_binary(r"System32\\wbem\\WMIC.exe"));'
+    if old_wmic in text:
+        net_rs.write_text(text.replace(old_wmic, new_wmic), encoding='utf-8', newline='\n')
+
+    # --- C. Thread ID & Assistant ID path-traversal validation ---
+    threads_utils = JAN / 'src-tauri/src/core/threads/utils.rs'
+    replace_once(
+        threads_utils,
+        "use std::path::{Path, PathBuf};\n",
+        "use std::path::{Component, Path, PathBuf};\n",
+    )
+    if 'pub fn validate_thread_id' not in threads_utils.read_text(encoding='utf-8'):
+        replace_once(
+            threads_utils,
+            "pub fn get_data_dir(data_folder: &Path) -> PathBuf {",
+            """pub fn validate_thread_id(thread_id: &str) -> Result<(), String> {
+    if thread_id.is_empty()
+        || thread_id == "."
+        || thread_id == ".."
+        || thread_id.contains('/')
+        || thread_id.contains('\\\\')
+        || thread_id.contains('\\0')
+        || thread_id.contains(':')
+        || thread_id.ends_with('.')
+        || thread_id.ends_with(' ')
+    {
+        return Err("Invalid thread id".to_string());
+    }
+    let mut components = Path::new(thread_id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err("Invalid thread id".to_string()),
+    }
+}
+
+pub fn get_data_dir(data_folder: &Path) -> PathBuf {""",
+        )
+    replace_once(
+        threads_utils,
+        """pub fn ensure_thread_dir_exists(data_folder: &Path, thread_id: &str) -> Result<(), String> {
+    ensure_data_dirs(data_folder)?;""",
+        """pub fn ensure_thread_dir_exists(data_folder: &Path, thread_id: &str) -> Result<(), String> {
+    validate_thread_id(thread_id)?;
+    ensure_data_dirs(data_folder)?;""",
+    )
+
+    threads_helpers = JAN / 'src-tauri/src/core/threads/helpers.rs'
+    replace_once(
+        threads_helpers,
+        """    thread_id: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let path = get_messages_path(data_folder, thread_id);""",
+        """    thread_id: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    super::utils::validate_thread_id(thread_id)?;
+    let path = get_messages_path(data_folder, thread_id);""",
+    )
+    replace_once(
+        threads_helpers,
+        """    thread: &serde_json::Value,
+) -> Result<(), String> {
+    let path = get_thread_metadata_path(data_folder, thread_id);""",
+        """    thread: &serde_json::Value,
+) -> Result<(), String> {
+    super::utils::validate_thread_id(thread_id)?;
+    let path = get_thread_metadata_path(data_folder, thread_id);""",
+    )
+
+    threads_cmds = JAN / 'src-tauri/src/core/threads/commands.rs'
+    replace_once(
+        threads_cmds,
+        "        get_thread_dir, get_thread_metadata_path,\n",
+        "        get_thread_dir, get_thread_metadata_path, validate_thread_id,\n",
+    )
+    for old_snip, new_snip in (
+        ('    let thread_id = thread\n        .get("id")\n        .and_then(|id| id.as_str())\n        .ok_or("Missing thread id")?;\n    let thread_dir = get_thread_dir(&data_folder, thread_id);',
+         '    let thread_id = thread\n        .get("id")\n        .and_then(|id| id.as_str())\n        .ok_or("Missing thread id")?;\n    validate_thread_id(thread_id)?;\n    let thread_dir = get_thread_dir(&data_folder, thread_id);'),
+        ('    // Use file-based storage on desktop\n    let data_folder = get_jan_data_folder_path(app_handle);\n    let thread_dir = get_thread_dir(&data_folder, &thread_id);',
+         '    // Use file-based storage on desktop\n    validate_thread_id(&thread_id)?;\n    let data_folder = get_jan_data_folder_path(app_handle);\n    let thread_dir = get_thread_dir(&data_folder, &thread_id);'),
+        ('    // Use file-based storage on desktop\n    let data_folder = get_jan_data_folder_path(app_handle);\n    read_messages_from_file(&data_folder, &thread_id)',
+         '    // Use file-based storage on desktop\n    validate_thread_id(&thread_id)?;\n    let data_folder = get_jan_data_folder_path(app_handle);\n    read_messages_from_file(&data_folder, &thread_id)'),
+        ('    let thread_id = {\n        let id = message\n            .get("thread_id")\n            .and_then(|v| v.as_str())\n            .ok_or("Missing thread_id")?;\n        id.to_string()\n    };\n    let path = get_messages_path(&data_folder, &thread_id);',
+         '    let thread_id = {\n        let id = message\n            .get("thread_id")\n            .and_then(|v| v.as_str())\n            .ok_or("Missing thread_id")?;\n        id.to_string()\n    };\n    validate_thread_id(&thread_id)?;\n    let path = get_messages_path(&data_folder, &thread_id);'),
+        ('    let thread_id = message\n        .get("thread_id")\n        .and_then(|v| v.as_str())\n        .ok_or("Missing thread_id")?;\n    let message_id = message',
+         '    let thread_id = message\n        .get("thread_id")\n        .and_then(|v| v.as_str())\n        .ok_or("Missing thread_id")?;\n    validate_thread_id(thread_id)?;\n    let message_id = message'),
+        ('    // Use file-based storage on desktop\n    let data_folder = get_jan_data_folder_path(app_handle);\n    // Acquire per-thread lock before modifying',
+         '    // Use file-based storage on desktop\n    validate_thread_id(&thread_id)?;\n    let data_folder = get_jan_data_folder_path(app_handle);\n    // Acquire per-thread lock before modifying'),
+    ):
+        replace_once(threads_cmds, old_snip, new_snip)
+    old_meta = '    // Use file-based storage on desktop\n    let data_folder = get_jan_data_folder_path(app_handle);\n    let path = get_thread_metadata_path(&data_folder, &thread_id);'
+    new_meta = '    // Use file-based storage on desktop\n    validate_thread_id(&thread_id)?;\n    let data_folder = get_jan_data_folder_path(app_handle);\n    let path = get_thread_metadata_path(&data_folder, &thread_id);'
+    text = threads_cmds.read_text(encoding='utf-8')
+    if old_meta in text:
+        threads_cmds.write_text(text.replace(old_meta, new_meta), encoding='utf-8', newline='\n')
+
+    threads_tests = JAN / 'src-tauri/src/core/threads/tests.rs'
+    thread_sec_test = """
+#[tokio::test]
+async fn test_rejects_thread_id_path_traversal() {
+    let (app, data_dir) = mock_app_with_temp_data_dir();
+    let app_handle = app.handle().clone();
+    let sentinel = data_dir.join("outside-thread.txt");
+    fs::create_dir_all(&*data_dir).unwrap();
+    fs::write(&sentinel, "keep").unwrap();
+
+    for bad in ["../escape", "a/b", r"a\\b", "..", ".", "", "C:evil", "bad.", "bad "] {
+        assert!(super::utils::validate_thread_id(bad).is_err(), "expected {bad:?} rejected");
+        assert!(delete_thread(app_handle.clone(), bad.to_string()).await.is_err());
+        assert!(list_messages(app_handle.clone(), bad.to_string()).await.is_err());
+        assert!(get_thread_assistant(app_handle.clone(), bad.to_string()).await.is_err());
+        assert!(modify_thread(app_handle.clone(), json!({"id": bad})).await.is_err());
+        assert!(create_message(app_handle.clone(), json!({"thread_id": bad, "role": "user"})).await.is_err());
+    }
+    assert!(sentinel.exists());
+}
+"""
+    ttext = threads_tests.read_text(encoding='utf-8')
+    if 'fn test_rejects_thread_id_path_traversal' not in ttext:
+        threads_tests.write_text(ttext.rstrip() + '\n' + thread_sec_test, encoding='utf-8', newline='\n')
+
+    assistant_ext = JAN / 'extensions/assistant-extension/src/index.ts'
+    replace_once(
+        assistant_ext,
+        """  async createAssistant(assistant: Assistant): Promise<void> {
+    const assistantPath = await joinPath([""",
+        """  private validateAssistantId(id: string): void {
+    if (
+      !id ||
+      id === '.' ||
+      id === '..' ||
+      /[\\/\\\\\\0:]/.test(id) ||
+      id.endsWith('.') ||
+      id.endsWith(' ')
+    ) {
+      throw new Error('Invalid assistant id')
+    }
+  }
+
+  async createAssistant(assistant: Assistant): Promise<void> {
+    this.validateAssistantId(assistant.id)
+    const assistantPath = await joinPath([""",
+    )
+    replace_once(
+        assistant_ext,
+        """  async deleteAssistant(assistant: Assistant): Promise<void> {
+    const assistantPath = await joinPath([""",
+        """  async deleteAssistant(assistant: Assistant): Promise<void> {
+    this.validateAssistantId(assistant.id)
+    const assistantPath = await joinPath([""",
+    )
+
+    # --- D. Filesystem command scoping & dangling-symlink guard ---
+    fs_helpers = JAN / 'src-tauri/src/core/filesystem/helpers.rs'
+    replace_once(
+        fs_helpers,
+        """    if !canonical_path.starts_with(&canonical_data) {
+        return Err(format!(
+            "Path {} is outside of Jan data folder {}",
+            canonical_path.display(),
+            canonical_data.display()
+        ));
+    }
+
+    Ok((canonical_data, canonical_path))""",
+        """    // Reject dangling or escaping symlinks along the path within the data folder.
+    if let Ok(rel) = resolved_path.strip_prefix(&canonical_data) {
+        let mut cur = canonical_data.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&cur).map_err(|e| {
+                        format!("Failed to read symlink {}: {}", cur.display(), e)
+                    })?;
+                    let absolute_target = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or(&canonical_data).join(target)
+                    };
+                    let resolved_target =
+                        normalize_scope_path(canonicalize_for_scope(&absolute_target));
+                    if !resolved_target.starts_with(&canonical_data) {
+                        return Err(format!(
+                            "Symlink {} points outside of Jan data folder {}",
+                            cur.display(),
+                            canonical_data.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !canonical_path.starts_with(&canonical_data) {
+        return Err(format!(
+            "Path {} is outside of Jan data folder {}",
+            canonical_path.display(),
+            canonical_data.display()
+        ));
+    }
+
+    Ok((canonical_data, canonical_path))""",
+    )
+
+    fs_cmds = JAN / 'src-tauri/src/core/filesystem/commands.rs'
+    for old_snip, new_snip in (
+        ("""    let path = resolve_path(app_handle, &args[0]);
+    fs::create_dir_all(&path).map_err(|e| e.to_string())""",
+         """    let (_root, path) = resolve_app_path_within_jan_data_folder(app_handle, &args[0])?;
+    fs::create_dir_all(&path).map_err(|e| e.to_string())"""),
+        ("""    let source = resolve_path(app_handle.clone(), &args[0]);
+    let destination = resolve_path(app_handle, &args[1]);""",
+         """    let (_root, source) = resolve_app_path_within_jan_data_folder(app_handle.clone(), &args[0])?;
+    let (_root, destination) = resolve_app_path_within_jan_data_folder(app_handle, &args[1])?;"""),
+        ("""    let path = resolve_path(app_handle, &args[0]);
+    Ok(path.exists())""",
+         """    let (_root, path) = resolve_app_path_within_jan_data_folder(app_handle, &args[0])?;
+    Ok(path.exists())"""),
+        ("""    let path = resolve_path(app_handle, &args[0]);
+    fs::read_to_string(&path).map_err(|e| e.to_string())""",
+         """    let (_root, path) = resolve_app_path_within_jan_data_folder(app_handle, &args[0])?;
+    fs::read_to_string(&path).map_err(|e| e.to_string())"""),
+        ("""    let path = resolve_path(app_handle, &args[0]);
+    let content = &args[1];
+    fs::write(&path, content).map_err(|e| e.to_string())""",
+         """    let (_root, path) = resolve_app_path_within_jan_data_folder(app_handle, &args[0])?;
+    let content = &args[1];
+    fs::write(&path, content).map_err(|e| e.to_string())"""),
+        ("""    let path_buf = std::path::PathBuf::from(path);
+    let (_jan_data_folder, output_dir_buf) =
+        resolve_app_path_within_jan_data_folder(app, output_dir)?;""",
+         """    let (_jan_data_folder, path_buf) =
+        resolve_app_path_within_jan_data_folder(app.clone(), path)?;
+    let (_jan_data_folder, output_dir_buf) =
+        resolve_app_path_within_jan_data_folder(app, output_dir)?;"""),
+    ):
+        replace_once(fs_cmds, old_snip, new_snip)
+
+    fs_tests = JAN / 'src-tauri/src/core/filesystem/tests.rs'
+    fs_sec_test = """
+#[test]
+fn test_fs_commands_reject_paths_outside_data_folder() {
+    let app = mock_app();
+    let outside = unique_test_dir("cmd-outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("secret.txt");
+    fs::write(&outside_file, "secret").unwrap();
+    let outside_str = outside_file.to_string_lossy().to_string();
+
+    for target in ["../outside/secret.txt", outside_str.as_str()] {
+        assert!(mkdir(app.handle().clone(), vec![target.to_string()]).is_err());
+        assert!(exists_sync(app.handle().clone(), vec![target.to_string()]).is_err());
+        assert!(read_file_sync(app.handle().clone(), vec![target.to_string()]).is_err());
+        assert!(write_file_sync(app.handle().clone(), vec![target.to_string(), "x".to_string()]).is_err());
+        assert!(mv(app.handle().clone(), vec![target.to_string(), "file://dst".to_string()]).is_err());
+        assert!(mv(app.handle().clone(), vec!["file://src".to_string(), target.to_string()]).is_err());
+    }
+
+    let _ = fs::remove_dir_all(&outside);
+}
+"""
+    ftext = fs_tests.read_text(encoding='utf-8')
+    if 'fn test_fs_commands_reject_paths_outside_data_folder' not in ftext:
+        fs_tests.write_text(ftext.rstrip() + '\n' + fs_sec_test, encoding='utf-8', newline='\n')
 
 
 if __name__ == '__main__':

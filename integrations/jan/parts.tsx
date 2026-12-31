@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Check, ChevronsUpDown, Info } from 'lucide-react'
-import { openUrl } from '@tauri-apps/plugin-opener'
+import { openSafeExternalUrl } from './externalLinks'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -26,7 +26,7 @@ export const useTitlebarRightInset = () => {
   return (IS_WINDOWS || IS_LINUX) && buttons > 0 ? buttons * 32 + 24 : 0
 }
 
-export const openExternal = (url: string) => { void openUrl(url).catch(() => window.open(url, '_blank')) }
+export const openExternal = (url: string) => { void openSafeExternalUrl(url) }
 
 const DOT: Record<ServerState, string> = {
   ready: 'bg-[var(--rl-green)]',
