@@ -9256,7 +9256,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         if (glu_alloc_dep) {
             for (int i = 0; i < cgraph->n_nodes; ++i) {
                 const ggml_tensor * node = cgraph->nodes[i];
-                if (node->op == GGML_OP_MUL_MAT && node->ne[1] <= 4 && i + 2 < cgraph->n_nodes &&
+                // Dense multi-column MMVQ gate+up+GEGLU (T=2..4) regressed MedGemma MTP (+1.05 ms on Turbo); keep T=1 only.
+                if (node->op == GGML_OP_MUL_MAT && node->ne[1] == 1 && i + 2 < cgraph->n_nodes &&
                         ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
                     ggml_tensor * s1 = node->src[1];
                     if (s1 && s1->op != GGML_OP_NONE) {

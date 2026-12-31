@@ -337,7 +337,7 @@ static __global__ void __launch_bounds__(256) q4hs_prep_kernel(
     }
 }
 
-// Pass 1 (templated TB for T = 1, 2, 3): read Q4_G32 ONCE across all TB tokens.
+// Pass 1 (templated TB for T = 1, 2, 3, 4): read Q4_G32 ONCE across all TB tokens.
 template <int TB>
 static __global__ void __launch_bounds__(256) q4hs_scan_kernel(
         const uint8_t * __restrict__ d_qs,
@@ -527,15 +527,16 @@ static __global__ void __launch_bounds__(256) q4hs_rescore_kernel(
 
     const int wave = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
-    const int cid  = (int) blockIdx.x * 8 + wave;
-    if (cid >= cnt) return;
+    const int stride = (int) gridDim.x * 8;
+    const float * xt = x + (size_t) t * (size_t) K;
+    for (int cid = (int) blockIdx.x * 8 + wave; cid < cnt; cid += stride) {
+        const int row = d_cands[(size_t) t * Q4HS_MAX_CAND + cid];
+        if (row < 0 || row >= N) continue;
 
-    const int row = d_cands[(size_t) t * Q4HS_MAX_CAND + cid];
-    if (row < 0 || row >= N) return;
-
-    const float sum = q4hs_dot_row<WT>(w_raw, row, x + (size_t) t * (size_t) K, n_groups, K, lane);
-    if (lane == 0) {
-        dst[(size_t) t * (size_t) N + row] = sum;
+        const float sum = q4hs_dot_row<WT>(w_raw, row, xt, n_groups, K, lane);
+        if (lane == 0) {
+            dst[(size_t) t * (size_t) N + row] = sum;
+        }
     }
 }
 
@@ -552,12 +553,13 @@ static __global__ void __launch_bounds__(256) q4hs_rescore_fallback_kernel(
 
     const int wave = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * 8 + wave;
-    if (row >= N) return;
-
-    const float sum = q4hs_dot_row<WT>(w_raw, row, x + (size_t) t * (size_t) K, n_groups, K, lane);
-    if (lane == 0) {
-        dst[(size_t) t * (size_t) N + row] = sum;
+    const int stride = (int) gridDim.x * 8;
+    const float * xt = x + (size_t) t * (size_t) K;
+    for (int row = (int) blockIdx.x * 8 + wave; row < N; row += stride) {
+        const float sum = q4hs_dot_row<WT>(w_raw, row, xt, n_groups, K, lane);
+        if (lane == 0) {
+            dst[(size_t) t * (size_t) N + row] = sum;
+        }
     }
 }
 
@@ -658,19 +660,22 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
         q4hs_scan_kernel<2><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     } else if (T == 3) {
         q4hs_scan_kernel<3><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
+    } else if (T == 4) {
+        q4hs_scan_kernel<4><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     } else {
         q4hs_scan_generic_kernel<<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
     }
     q4hs_filter_kernel<<<dim3((e.N + 255) / 256, T), 256, 0, stream>>>(out, e.d_rad, e.d_xnorm, e.d_max_lb, e.d_count, e.d_cands, e.N, margin);
+    constexpr int Q4HS_RESCORE_GRID = 160; // 4 WGs/CU on Strix Halo (40 CUs); grid-stride avoids 147K empty blocks
     if (src0->type == GGML_TYPE_BF16) {
-        q4hs_rescore_kernel<1><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
-        q4hs_rescore_fallback_kernel<1><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_kernel<1><<<dim3(Q4HS_RESCORE_GRID, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_fallback_kernel<1><<<dim3(Q4HS_RESCORE_GRID, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
     } else if (src0->type == GGML_TYPE_Q6_K) {
-        q4hs_rescore_kernel<2><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
-        q4hs_rescore_fallback_kernel<2><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_kernel<2><<<dim3(Q4HS_RESCORE_GRID, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_fallback_kernel<2><<<dim3(Q4HS_RESCORE_GRID, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
     } else {
-        q4hs_rescore_kernel<0><<<dim3(Q4HS_MAX_CAND / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
-        q4hs_rescore_fallback_kernel<0><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_kernel<0><<<dim3(Q4HS_RESCORE_GRID, T), 256, 0, stream>>>(src0->data, x, e.d_count, e.d_cands, out, e.N, e.n_groups, e.K);
+        q4hs_rescore_fallback_kernel<0><<<dim3(Q4HS_RESCORE_GRID, T), 256, 0, stream>>>(src0->data, x, e.d_count, out, e.N, e.n_groups, e.K);
     }
     CUDA_CHECK(cudaGetLastError());
 
