@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { request, useStrixLlamaStatus, LAST_MODEL_KEY, type Catalog, type Companions, type Profile } from './status'
+import { useModelPrefs } from './modelPrefs'
 
 // The catalog and the profile being edited, shared by the model pages, the welcome screen and the
 // header's load button. Actions return whether they succeeded; a failure is kept raw in `error`
@@ -75,7 +76,8 @@ export const useModelStore = create<Store>((set, get) => {
         const models = catalog.models.filter(m => m.role === 'model')
         const running = useStrixLlamaStatus.getState().status?.model_path
         const current = get().selected
-        const pick = [current, sessionStorage.getItem(SELECTED_KEY), localStorage.getItem(LAST_MODEL_KEY)]
+        const defaultModelId = useModelPrefs.getState().defaultModelId
+        const pick = [current, sessionStorage.getItem(SELECTED_KEY), defaultModelId, localStorage.getItem(LAST_MODEL_KEY)]
           .find(id => id && models.some(m => m.id === id))
           || models.find(m => m.path === running)?.id || models[0]?.id || ''
         if (pick !== current || !get().profile || (refresh && sameProfile(get().profile, get().saved))) await get().select(pick)
@@ -156,6 +158,12 @@ export const useModelStore = create<Store>((set, get) => {
 export function useNextModel() {
   const catalog = useModelStore(s => s.catalog)
   const selected = useModelStore(s => s.selected)
+  const defaultModelId = useModelPrefs(s => s.defaultModelId)
   const models = catalog?.models.filter(m => m.role === 'model') ?? []
-  return models.find(m => m.id === selected) ?? models.find(m => m.id === localStorage.getItem(LAST_MODEL_KEY))
+  return (
+    models.find(m => m.id === selected) ??
+    models.find(m => m.id === defaultModelId) ??
+    models.find(m => m.id === localStorage.getItem(LAST_MODEL_KEY)) ??
+    models[0]
+  )
 }

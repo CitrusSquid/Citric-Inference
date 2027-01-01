@@ -1388,6 +1388,9 @@ class ManagerTests(unittest.TestCase):
                                  ['1','1','0','0.005','2'])
                 for flag in ('STRIX_GDN_WY','STRIX_SPEC_DRAFT_CAP','LLAMA_MTP_QSA'): self.assertNotIn(flag,env)
             self.assertNotIn('STRIX_GDN_WY',m.runtime_environment(cfg,self.model))
+            env_p4=m.runtime_environment(dict(cfg,parallel=4),model)
+            self.assertEqual(env_p4['STRIX_SPEC_DRAFT_BY_SLOTS'],'2,1,0')
+            self.assertEqual(env_p4['STRIX_SPEC_DRAFT_BY_SLOTS_SAMPLED'],'2,1,0')
             with patch.dict(m.NEMO_PROFILE,mtp_enabled=False):
                 self.assertFalse(m.profile(model)['mtp'])
                 with self.assertRaises(m.ManagerError): m.argv(model,cfg)

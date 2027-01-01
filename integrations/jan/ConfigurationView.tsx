@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeftRight, ChevronRight, Eye, EyeOff, Play, RotateCw, Square } from 'lucide-react'
+import { ArrowLeftRight, ChevronDown, ChevronRight, Eye, EyeOff, Play, RotateCw, Square } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -25,6 +25,7 @@ export default function ConfigurationView() {
   const { catalog, selected, profile, saved, companions, gpuBudget, busy, select, setField, discard, save, reload } = useModelStore()
   const [autoload, setAutoload] = useState(autoloadEnabled)
   const [advanced, setAdvanced] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
   // the network setting is the app's, not the model's, but is saved from the same bar as the profile
   const network = useStrixLlamaNetwork(s => s.network)
   const netDraft = useStrixLlamaNetwork(s => s.draft)
@@ -141,7 +142,19 @@ export default function ConfigurationView() {
           control={<Choice ariaLabel={tr('config.model.file')} className="max-w-72" value={selected} onChange={id => void select(id)}
             options={models.map(m => ({ value: m.id, label: m.filename, hint: [m.quant, gb(m.size)].filter(Boolean).join(' · ') }))} />} />
         {model && <ServerRow model={model} />}
-        {planned && <Row title={tr('config.about')} description={tr(glimmer ? 'config.glimmer.card' : 'config.nemo.card')} />}
+        {planned && (
+          <Collapsible open={aboutOpen} onOpenChange={setAboutOpen}>
+            <CollapsibleTrigger asChild>
+              <button type="button" className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-accent/40">
+                <span className="text-[13px] font-medium text-foreground">{tr('config.about')}</span>
+                <ChevronDown className={cn('size-4 shrink-0 text-muted-foreground transition-transform', aboutOpen && 'rotate-180')} />
+              </button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="px-4 pb-3 pt-0 text-xs leading-relaxed text-muted-foreground">
+              {tr(glimmer ? 'config.glimmer.card' : 'config.nemo.card')}
+            </CollapsibleContent>
+          </Collapsible>
+        )}
         {model && (
           <Row title={tr('config.model.attention')} info={qsaModel && !qwen4 ? tr('config.model.attentionInfo') : undefined}
             description={qwen4 ? tr('config.qwen4.attention') : qsaModel ? tr('config.model.attentionOn') : tr('config.model.attentionDefault')}
@@ -428,11 +441,15 @@ function ServerRow({ model }: { model: Model }) {
       control={mine ? (
         <div className="flex items-center gap-2">
           <StatePill state={state} />
-          <Button size="sm" variant="outline" className="h-8" disabled={busy} onClick={() => void unload()}><Square className="size-3.5" />{tr('actions.unload')}</Button>
+          <Button size="sm" variant="outline" className="h-8 w-[108px] justify-center" disabled={busy} onClick={() => void unload()}>
+            <Square className="size-3.5 shrink-0" />
+            <span className="truncate">{tr('actions.unload')}</span>
+          </Button>
         </div>
       ) : (
-        <Button size="sm" className="h-8" disabled={busy || !status?.runtime_available} onClick={() => void run()}>
-          {other ? <ArrowLeftRight className="size-3.5" /> : <Play className="size-3.5" />}{other ? tr('actions.switch') : tr('actions.load')}
+        <Button size="sm" className="h-8 w-[108px] justify-center" disabled={busy || !status?.runtime_available} onClick={() => void run()}>
+          {other ? <ArrowLeftRight className="size-3.5 shrink-0" /> : <Play className="size-3.5 shrink-0" />}
+          <span className="truncate">{other ? tr('actions.switch') : tr('actions.loadShort')}</span>
         </Button>
       )} />
   )

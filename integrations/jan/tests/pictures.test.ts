@@ -77,6 +77,27 @@ describe('picture placement in requests', () => {
     })
   })
 
+  it('unpacks __strixPreviewScreenshot tool output with image_url before text', () => {
+    const payload = {
+      __strixPreviewScreenshot: true,
+      content: [
+        { type: 'text', text: 'Diagnostics ok' },
+        { type: 'image', data: 'data:image/png;base64,AAAA', mimeType: 'image/png' },
+      ],
+    }
+    const out = picturesFirst({
+      messages: [{ role: 'tool', tool_call_id: 'shot1', content: JSON.stringify(payload) }],
+    })
+    expect(out.messages[0]).toEqual({
+      role: 'tool',
+      tool_call_id: 'shot1',
+      content: [
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        { type: 'text', text: 'Diagnostics ok' },
+      ],
+    })
+  })
+
   it('sends saved text-first threads without changing the display or earlier request bytes', async () => {
     const when = new Date(2026, 9, 24, 10)
     const saved = newUserThreadContent('thread', 'Compare these.', [

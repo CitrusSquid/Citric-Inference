@@ -73,10 +73,31 @@ static __global__ void __launch_bounds__(256) w2_km_repack_chunk_kernel(
     }
 }
 
+static bool w2_km_nt_load_env() {
+    static const bool v = getenv("STRIX_W2_KM_NT") && atoi(getenv("STRIX_W2_KM_NT")) != 0;
+    return v;
+}
+
+template <bool NT>
+__device__ __forceinline__ uint16_t w2_km_load_u16(const void * p) {
+#if defined(__clang__)
+    if constexpr (NT) return __builtin_nontemporal_load((const uint16_t *) p);
+#endif
+    return *(const uint16_t *) p;
+}
+
+template <bool NT>
+__device__ __forceinline__ uint32_t w2_km_load_u32(const void * p) {
+#if defined(__clang__)
+    if constexpr (NT) return __builtin_nontemporal_load((const uint32_t *) p);
+#endif
+    return *(const uint32_t *) p;
+}
+
 // Deterministic, zero-atomic, zero-memset decode kernel with exact ReLU^2 zero-skipping.
 // Grid: (6, n_used, T). Each wave owns 128 output rows (32 lanes * 4 rows = 64 B exact L2 sector per active channel).
 // At T=1, 6 * 10 = 60 WGs fill all 40 Strix Halo CUs cleanly.
-template <int NWAVES, int BATCH = 0>
+template <int NWAVES, int BATCH = 0, bool NT = false>
 static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
         const uint8_t * __restrict__ w,
         const float * __restrict__ src1,
@@ -123,7 +144,7 @@ static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
         float bacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const uint8_t * kblk_ptr = expert_base + (size_t) kblk * W2_KM_KBLK_BYTES;
         const uint8_t * q_base   = kblk_ptr + W2_KM_M + mb * 64 + lane * 2;
-        const uint32_t sc4       = (BATCH > 0) ? *(const uint32_t *)(kblk_ptr + mb * 128 + lane * 4) : 0u;
+        const uint32_t sc4       = (BATCH > 0) ? w2_km_load_u32<NT>(kblk_ptr + mb * 128 + lane * 4) : 0u;
 
         if constexpr (BATCH >= 2) {
             while (__popc(nz) >= 8) {
@@ -138,7 +159,7 @@ static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
                 }
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    p[i] = *(const uint16_t *)(q_base + (size_t) l[i] * 384);
+                    p[i] = w2_km_load_u16<NT>(q_base + (size_t) l[i] * 384);
                 }
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -156,10 +177,10 @@ static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
                 const float hl1 = __shfl(h_lane, l1, 32);
                 const float hl2 = __shfl(h_lane, l2, 32);
                 const float hl3 = __shfl(h_lane, l3, 32);
-                const uint32_t p0 = *(const uint16_t *)(q_base + (size_t) l0 * 384);
-                const uint32_t p1 = *(const uint16_t *)(q_base + (size_t) l1 * 384);
-                const uint32_t p2 = *(const uint16_t *)(q_base + (size_t) l2 * 384);
-                const uint32_t p3 = *(const uint16_t *)(q_base + (size_t) l3 * 384);
+                const uint32_t p0 = w2_km_load_u16<NT>(q_base + (size_t) l0 * 384);
+                const uint32_t p1 = w2_km_load_u16<NT>(q_base + (size_t) l1 * 384);
+                const uint32_t p2 = w2_km_load_u16<NT>(q_base + (size_t) l2 * 384);
+                const uint32_t p3 = w2_km_load_u16<NT>(q_base + (size_t) l3 * 384);
                 accum_p(p0, hl0, bacc);
                 accum_p(p1, hl1, bacc);
                 accum_p(p2, hl2, bacc);
@@ -170,11 +191,11 @@ static __global__ void __launch_bounds__(NWAVES * 32) w2_km_decode_kernel(
             const int l = __ffs(nz) - 1;
             nz &= nz - 1;
             const float hl = __shfl(h_lane, l, 32);
-            const uint32_t p  = *(const uint16_t *)(q_base + (size_t) l * 384);
+            const uint32_t p  = w2_km_load_u16<NT>(q_base + (size_t) l * 384);
             accum_p(p, hl, bacc);
         }
 
-        const uint32_t sc = (BATCH > 0) ? sc4 : *(const uint32_t *)(kblk_ptr + mb * 128 + lane * 4);
+        const uint32_t sc = (BATCH > 0) ? sc4 : w2_km_load_u32<NT>(kblk_ptr + mb * 128 + lane * 4);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             out_acc[k] = fmaf(bacc[k], w2_km_e8m0_half((uint8_t)((sc >> (8 * k)) & 0xFFu)), out_acc[k]);
@@ -290,21 +311,27 @@ bool ggml_cuda_nemo_w2_km_decode(
     static const int force_nw = getenv("STRIX_W2_KM_NWAVES") ? atoi(getenv("STRIX_W2_KM_NWAVES")) : 0;
     static const int batch_lv = getenv("STRIX_W2_KM_BATCH") ? atoi(getenv("STRIX_W2_KM_BATCH")) : 1;
     const int nw = (force_nw == 1 || force_nw == 2 || force_nw == 4 || force_nw == 8) ? force_nw : (T <= 4 ? 4 : (T <= 8 ? 2 : 1));
-    auto launch = [&](auto nw_tag) {
+    const bool use_nt = w2_km_nt_load_env();
+    auto launch_nt = [&](auto nw_tag, auto nt_tag) {
         constexpr int NW = decltype(nw_tag)::value;
+        constexpr bool NT = decltype(nt_tag)::value;
         if (batch_lv >= 2) {
-            w2_km_decode_kernel<NW, 2><<<grid, NW * 32, 0, stream>>>(
+            w2_km_decode_kernel<NW, 2, NT><<<grid, NW * 32, 0, stream>>>(
                 (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
                 ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
         } else if (batch_lv == 1) {
-            w2_km_decode_kernel<NW, 1><<<grid, NW * 32, 0, stream>>>(
+            w2_km_decode_kernel<NW, 1, NT><<<grid, NW * 32, 0, stream>>>(
                 (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
                 ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
         } else {
-            w2_km_decode_kernel<NW, 0><<<grid, NW * 32, 0, stream>>>(
+            w2_km_decode_kernel<NW, 0, NT><<<grid, NW * 32, 0, stream>>>(
                 (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
                 ids_s1, src1->ne[1], x_s1, x_s2, d_s1, d_s2);
         }
+    };
+    auto launch = [&](auto nw_tag) {
+        if (use_nt) launch_nt(nw_tag, std::true_type{});
+        else        launch_nt(nw_tag, std::false_type{});
     };
     switch (nw) {
         case 1: launch(std::integral_constant<int, 1>{}); break;

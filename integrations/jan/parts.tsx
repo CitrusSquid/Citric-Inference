@@ -8,7 +8,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { useTranslation } from '@/i18n/react-i18next-compat'
 import { useTitlebarLayout } from '@/stores/titlebar-layout-store'
-import type { ServerState } from './status'
+import { useStrixLlamaStatus, type ServerState } from './status'
 
 // The small parts every view shares, in Rulith's design language (rulith-theme.css has the palette):
 // section labels in small capitals above hairline cards, rows of name / one line / control, pills for state.
@@ -41,18 +41,55 @@ export function StateDot({ state, className }: { state: ServerState; className?:
 
 const PILL: Record<ServerState, string> = {
   ready: 'border-[var(--rl-green)]/50 bg-[var(--rl-green-soft)] text-[var(--rl-green)]',
-  loading: 'border-[var(--rl-amber)]/50 bg-[var(--rl-amber-soft)] text-[var(--rl-amber)]',
+  loading: 'border-[var(--rl-green)]/45 bg-transparent text-foreground',
   stopped: 'border-border text-muted-foreground',
   failed: 'border-destructive/50 bg-destructive/10 text-destructive',
 }
 
-// Rulith's status pill ("Agent running"): an outlined capsule in the state's colour
-export function StatePill({ state, className }: { state: ServerState; className?: string }) {
+// Rulith's status pill ("Agent running"): an outlined capsule in the state's colour.
+// Fixed horizontal width keeps state transitions from shifting adjacent controls; while
+// loading, a green bar fills left-to-right based on model load progress.
+export function StatePill({ state, fixedWidth = true, className }: { state: ServerState; fixedWidth?: boolean; className?: string }) {
   const tr = useTr()
+  const loadProgress = useStrixLlamaStatus(s => s.loadProgress)
+  if (state === 'loading') {
+    const pct = Math.max(0, Math.min(100, loadProgress))
+    return (
+      <span
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pct)}
+        className={cn(
+          'relative inline-flex h-6 shrink-0 items-center justify-center overflow-hidden rounded-full border px-2.5 text-xs font-medium',
+          fixedWidth && 'w-[108px]',
+          PILL.loading,
+          className,
+        )}
+      >
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 left-0 bg-[var(--rl-green)]/30 transition-[width] duration-500 ease-out"
+          style={{ width: `${pct}%` }}
+        />
+        <span className="relative z-10 inline-flex items-center gap-1.5">
+          <span aria-hidden className="inline-block size-2 shrink-0 rounded-full bg-[var(--rl-green)] animate-pulse" />
+          <span className="truncate">{tr('state.loading')}</span>
+        </span>
+      </span>
+    )
+  }
   return (
-    <span className={cn('inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium', PILL[state], className)}>
+    <span
+      className={cn(
+        'inline-flex h-6 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-xs font-medium',
+        fixedWidth && 'w-[108px]',
+        PILL[state],
+        className,
+      )}
+    >
       <StateDot state={state} />
-      {tr(`state.${state}`)}
+      <span className="truncate">{tr(`state.${state}`)}</span>
     </span>
   )
 }

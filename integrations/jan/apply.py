@@ -41,8 +41,10 @@ JAN = Path(ARGS[0]).resolve() if ARGS else ROOT / 'src/jan'
 # setup screen, the chat header's model state, the app-wide status poll, and the canned answers the
 # browser preview uses (fixtures.ts, imported only by development builds).
 UI_FILES = ('StrixLlamaPage.tsx', 'ModelsView.tsx', 'DownloadsView.tsx', 'ConfigurationView.tsx', 'LogsView.tsx', 'Welcome.tsx',
-            'ModelState.tsx', 'Sidebar.tsx', 'StrixLlamaSync.tsx', 'parts.tsx', 'store.ts', 'status.ts',
-            'attachments.ts', 'compact.ts', 'dates.ts', 'pictures.ts', 'downloads.ts', 'externalLinks.ts', 'fixtures.ts', 'tray.ts', 'strixllama.css', 'rulith-theme.css')
+            'ModelState.tsx', 'Sidebar.tsx', 'StrixLlamaSync.tsx', 'parts.tsx', 'store.ts', 'status.ts', 'modelPrefs.ts',
+            'attachments.ts', 'compact.ts', 'dates.ts', 'pictures.ts', 'downloads.ts', 'externalLinks.ts',
+            'telemetry.ts', 'ChatTelemetry.tsx', 'previewStore.ts', 'previewTools.ts', 'ArtifactPreviewPane.tsx',
+            'fixtures.ts', 'tray.ts', 'strixllama.css', 'rulith-theme.css')
 # NSIS setup hooks (Tauri's bundle.windows.nsis.installerHooks), run before the files are laid down
 NSIS_HOOKS = r"""Var LegacyDir
 Var MovedFrom
@@ -336,9 +338,10 @@ def desktop_lifecycle():
 
     cargo = native / 'Cargo.toml'
     cargo_text = cargo.read_text(encoding='utf-8')
-    if 'webview2-com = "0.38"\n' in cargo_text:
-        cargo_text = cargo_text.replace('webview2-com = "0.38"\n', '')
-        cargo.write_text(cargo_text, encoding='utf-8', newline='\n')
+    if 'webview2-com = "0.38"' not in cargo_text:
+        replace_once(cargo, "[target.'cfg(windows)'.dependencies]\n",
+                     "[target.'cfg(windows)'.dependencies]\n"
+                     'webview2-com = "0.38"\n')
     if 'windows = { version = "0.61"' not in cargo.read_text(encoding='utf-8'):
         replace_once(cargo, "[target.'cfg(windows)'.dependencies]\n",
                      "[target.'cfg(windows)'.dependencies]\n"
@@ -526,7 +529,8 @@ def desktop_tray():
             "open" => {
 ''')
     anchor = '            #[cfg(feature = "desktop")]\n            if option_env!("ENABLE_SYSTEM_TRAY_ICON")'
-    replace_once(lib, anchor, '''            #[cfg(windows)]
+    if '.on_navigation(' not in lib.read_text(encoding='utf-8'):
+        replace_once(lib, anchor, '''            #[cfg(windows)]
             {
                 setup_exit::listen(app.handle())?;
                 let tray = setup::setup_tray(app);
@@ -830,6 +834,7 @@ def main():
     desktop_lifecycle()
     desktop_tray()
     security_hardening()
+    main_screen_features()
     # Jan's own llama.cpp engine is not loaded at all. Left in, its extension downloads a Vulkan
     # backend on first start (llamacpp-b9967-win-vulkan..., seen in the download tray), starts an
     # embedding server, and registers the provider the picker then has to filter out. Everything
@@ -2704,6 +2709,1207 @@ fn test_fs_commands_reject_paths_outside_data_folder() {
     ftext = fs_tests.read_text(encoding='utf-8')
     if 'fn test_fs_commands_reject_paths_outside_data_folder' not in ftext:
         fs_tests.write_text(ftext.rstrip() + '\n' + fs_sec_test, encoding='utf-8', newline='\n')
+
+
+def main_screen_features():
+    """Per-conversation T/S + CTX HUD, subdued context-ring Send/Stop button, Verbose Thinking
+    live stream (+ live token/time badge and Ctrl+Enter Stop & Steer), and the offline-only
+    Side HTML/SVG Preview Pane with WebView2 Inspect & Fix loop guarded by the 3 anti-exfil walls.
+    """
+    # --- 1. Rust commands, custom strixpreview:// scheme, and Anti-Exfiltration Walls 1 & 2 ---
+    lib = JAN / 'src-tauri/src/lib.rs'
+    replace_once(
+        lib,
+        '            strixllama::strixllama_save_download,\n',
+        '            strixllama::strixllama_save_download,\n'
+        '            strixllama::strixllama_preview_register,\n'
+        '            strixllama::strixllama_preview_clear,\n'
+        '            strixllama::strixllama_capture_preview,\n',
+    )
+    replace_once(
+        lib,
+        '    let app = app_builder\n',
+        '    let app_builder = app_builder\n'
+        '        .register_uri_scheme_protocol("strixpreview", strixllama::handle_preview_protocol);\n'
+        '    let app = app_builder\n',
+    )
+    replace_once(
+        lib,
+        '                    .on_navigation(move |url| {\n'
+        '                        let scheme = url.scheme();\n'
+        '                        let is_internal = scheme == "tauri"\n',
+        '                    .on_navigation(move |url| {\n'
+        '                        let scheme = url.scheme();\n'
+        '                        if scheme == "strixpreview" || url.host_str() == Some("strixpreview.localhost") {\n'
+        '                            return false;\n'
+        '                        }\n'
+        '                        let is_internal = scheme == "tauri"\n',
+    )
+
+    tauri_conf = JAN / 'src-tauri/tauri.conf.json'
+    conf = json.loads(tauri_conf.read_text(encoding='utf-8'))
+    csp = conf.setdefault('app', {}).setdefault('security', {}).setdefault('csp', {})
+    want_frame = "'self' http://strixpreview.localhost strixpreview:"
+    if isinstance(csp, dict) and csp.get('frame-src') != want_frame:
+        csp['frame-src'] = want_frame
+        tauri_conf.write_text(json.dumps(conf, indent=2, ensure_ascii=False) + '\n',
+                              encoding='utf-8', newline='\n')
+
+    # Anti-Exfiltration Wall 1: tighten remote.urls so http://strixpreview.localhost gets zero Tauri IPC.
+    want_remote = ['http://tauri.localhost/*', 'http://localhost:1420/*']
+    for cap_name in ('default.json', 'desktop.json'):
+        cap_path = JAN / 'src-tauri/capabilities' / cap_name
+        cap = json.loads(cap_path.read_text(encoding='utf-8'))
+        remote = cap.get('remote')
+        if isinstance(remote, dict) and remote.get('urls') != want_remote:
+            remote['urls'] = want_remote
+            cap_path.write_text(json.dumps(cap, indent=2, ensure_ascii=False) + '\n',
+                                encoding='utf-8', newline='\n')
+
+    # --- 2. Per-conversation telemetry pipeline (model-factory, transport, useTokensCount) ---
+    factory = JAN / 'web-app/src/lib/model-factory.ts'
+    replace_once(
+        factory,
+        "import { picturesFirst } from '@/components/strixllama/pictures'\n",
+        "import { picturesFirst } from '@/components/strixllama/pictures'\n"
+        "import { createStrixMetadataExtractor } from '@/components/strixllama/telemetry'\n",
+    )
+    replace_once(
+        factory,
+        "  'auto_compact',\n])",
+        "  'auto_compact',\n  '__strixThreadId',\n])",
+    )
+    replace_once(
+        factory,
+        "      transformRequestBody: provider.provider === 'strixllama' ? picturesFirst : undefined,\n",
+        "      transformRequestBody: provider.provider === 'strixllama' ? picturesFirst : undefined,\n"
+        "      metadataExtractor:\n"
+        "        provider.provider === 'strixllama'\n"
+        "          ? createStrixMetadataExtractor(parameters.__strixThreadId as string | undefined)\n"
+        "          : undefined,\n",
+    )
+
+    transport = JAN / 'web-app/src/lib/custom-chat-transport.ts'
+    replace_once(
+        transport,
+        "import { withDateNotes } from '@/components/strixllama/dates'\n",
+        "import { withDateNotes } from '@/components/strixllama/dates'\n"
+        "import { clearThreadTelemetry, consumeInspectTurn } from '@/components/strixllama/telemetry'\n"
+        "import { isVisualLoopEnabled } from '@/components/strixllama/previewStore'\n"
+        "import {\n"
+        "  PREVIEW_LOOP_SYSTEM_INSTRUCTION,\n"
+        "  PREVIEW_WRITE_DESCRIPTION,\n"
+        "  PREVIEW_WRITE_INPUT_SCHEMA,\n"
+        "  PREVIEW_EDIT_DESCRIPTION,\n"
+        "  PREVIEW_EDIT_INPUT_SCHEMA,\n"
+        "  PREVIEW_READ_DESCRIPTION,\n"
+        "  PREVIEW_READ_INPUT_SCHEMA,\n"
+        "  PREVIEW_SCREENSHOT_DESCRIPTION,\n"
+        "  PREVIEW_SCREENSHOT_INPUT_SCHEMA,\n"
+        "} from '@/components/strixllama/previewTools'\n",
+    )
+    replace_once(
+        transport,
+        "      const mergedParams: Record<string, unknown> = {\n"
+        "        ...modelSamplingDefaults,\n"
+        "        ...(inferenceParams ?? {}),\n"
+        "        ...reasoningParams,\n"
+        "      }\n",
+        "      const mergedParams: Record<string, unknown> = {\n"
+        "        ...modelSamplingDefaults,\n"
+        "        ...(inferenceParams ?? {}),\n"
+        "        ...reasoningParams,\n"
+        "        ...(providerId === 'strixllama' && threadId ? { __strixThreadId: threadId } : {}),\n"
+        "      }\n",
+    )
+    replace_once(
+        transport,
+        "    await this.refreshTools(options.abortSignal)\n",
+        "    await this.refreshTools(options.abortSignal)\n"
+        "    // Anti-Exfiltration Wall 3: suppress outbound web tools during Visual Preview Loop / Inspect turns\n"
+        "    const visualLoopOn = isVisualLoopEnabled(threadId)\n"
+        "    const suppressWebTools = consumeInspectTurn(threadId) || visualLoopOn\n"
+        "    if (suppressWebTools || visualLoopOn) {\n"
+        "      const nextTools = { ...this.tools }\n"
+        "      if (suppressWebTools) {\n"
+        "        delete nextTools['web_search']\n"
+        "        delete nextTools['web_fetch']\n"
+        "      }\n"
+        "      if (visualLoopOn && (useModelProvider.getState().selectedModel?.capabilities?.includes('tools') ?? this.modelSupportsTools)) {\n"
+        "        nextTools['preview_write'] = {\n"
+        "          description: PREVIEW_WRITE_DESCRIPTION,\n"
+        "          inputSchema: jsonSchema(PREVIEW_WRITE_INPUT_SCHEMA as Record<string, unknown>),\n"
+        "        } as Tool\n"
+        "        nextTools['preview_edit'] = {\n"
+        "          description: PREVIEW_EDIT_DESCRIPTION,\n"
+        "          inputSchema: jsonSchema(PREVIEW_EDIT_INPUT_SCHEMA as Record<string, unknown>),\n"
+        "        } as Tool\n"
+        "        nextTools['preview_read'] = {\n"
+        "          description: PREVIEW_READ_DESCRIPTION,\n"
+        "          inputSchema: jsonSchema(PREVIEW_READ_INPUT_SCHEMA as Record<string, unknown>),\n"
+        "        } as Tool\n"
+        "        nextTools['preview_screenshot'] = {\n"
+        "          description: PREVIEW_SCREENSHOT_DESCRIPTION,\n"
+        "          inputSchema: jsonSchema(PREVIEW_SCREENSHOT_INPUT_SCHEMA as Record<string, unknown>),\n"
+        "        } as Tool\n"
+        "      }\n"
+        "      this.tools = nextTools\n"
+        "    }\n",
+    )
+    replace_once(
+        transport,
+        "    const webSearchInstruction = this.buildWebSearchSystemInstruction()\n",
+        "    const webSearchInstruction = suppressWebTools ? '' : this.buildWebSearchSystemInstruction()\n"
+        "    const previewLoopInstruction = visualLoopOn ? PREVIEW_LOOP_SYSTEM_INSTRUCTION : ''\n",
+    )
+    replace_once(
+        transport,
+        "      [this.systemMessage, filesInstruction, webSearchInstruction]\n",
+        "      [this.systemMessage, filesInstruction, webSearchInstruction, previewLoopInstruction]\n",
+    )
+    replace_once(
+        transport,
+        "          useAppState.getState().updateThreadLiveTokenStats(threadId, undefined)\n"
+        "          if (useAppState.getState().currentStreamThreadId === threadId) {\n"
+        "            useAppState.getState().setCurrentStreamThreadId(undefined)\n"
+        "          }\n"
+        "        }\n"
+        "        const unwrapped = unwrapRetryError(error)\n",
+        "          useAppState.getState().updateThreadLiveTokenStats(threadId, undefined)\n"
+        "          clearThreadTelemetry(threadId)\n"
+        "          if (useAppState.getState().currentStreamThreadId === threadId) {\n"
+        "            useAppState.getState().setCurrentStreamThreadId(undefined)\n"
+        "          }\n"
+        "        }\n"
+        "        const unwrapped = unwrapRetryError(error)\n",
+    )
+    replace_once(
+        transport,
+        "          useAppState.getState().updateThreadLiveTokenStats(threadId, undefined)\n"
+        "          if (useAppState.getState().currentStreamThreadId === threadId) {\n"
+        "            useAppState.getState().setCurrentStreamThreadId(undefined)\n"
+        "          }\n"
+        "        }\n"
+        "        if (responseMessage) {\n",
+        "          useAppState.getState().updateThreadLiveTokenStats(threadId, undefined)\n"
+        "          clearThreadTelemetry(threadId)\n"
+        "          if (useAppState.getState().currentStreamThreadId === threadId) {\n"
+        "            useAppState.getState().setCurrentStreamThreadId(undefined)\n"
+        "          }\n"
+        "        }\n"
+        "        if (responseMessage) {\n",
+    )
+
+    tokens_hook = JAN / 'web-app/src/hooks/useTokensCount.ts'
+    replace_once(
+        tokens_hook,
+        "import { useAppState } from './useAppState'\n",
+        "import { useAppState } from './useAppState'\n"
+        "import { useStrixLlamaStatus } from '@/components/strixllama/status'\n",
+    )
+    replace_once(
+        tokens_hook,
+        "  const isLocalProvider =\n"
+        "    selectedProvider === 'llamacpp' || selectedProvider === 'mlx'\n"
+        "  const modelId = isLocalProvider ? selectedModel?.id : undefined\n",
+        "  const isStrix = selectedProvider === 'strixllama'\n"
+        "  const strixContext = useStrixLlamaStatus((s) => s.status?.profile?.context)\n"
+        "  const isLocalProvider =\n"
+        "    selectedProvider === 'llamacpp' || selectedProvider === 'mlx' || isStrix\n"
+        "  const modelId = isLocalProvider ? selectedModel?.id : undefined\n",
+    )
+    replace_once(
+        tokens_hook,
+        "    if (!modelId) {\n"
+        "      setModelProps(undefined)\n"
+        "      setLoading(false)\n"
+        "      return\n"
+        "    }\n"
+        "    const ext = getLocalPropsExtension(selectedProvider)\n",
+        "    if (!modelId || isStrix) {\n"
+        "      setModelProps(undefined)\n"
+        "      setLoading(false)\n"
+        "      return\n"
+        "    }\n"
+        "    const ext = getLocalPropsExtension(selectedProvider)\n",
+    )
+    replace_once(
+        tokens_hook,
+        "    const maxTokens = overflow?.contextTokens ?? modelProps?.nCtx\n",
+        "    const maxTokens = overflow?.contextTokens ?? (isStrix ? strixContext : modelProps?.nCtx)\n",
+    )
+    replace_once(
+        tokens_hook,
+        "    getProviderByName,\n"
+        "    selectedModel,\n"
+        "  ])",
+        "    getProviderByName,\n"
+        "    selectedModel,\n"
+        "    isStrix,\n"
+        "    strixContext,\n"
+        "  ])",
+    )
+
+    # --- 3. Verbose Thinking setting & interface toggle ---
+    iface_store = JAN / 'web-app/src/hooks/useInterfaceSettings.ts'
+    replace_once(
+        iface_store,
+        "  showTokenSpeed: boolean\n",
+        "  showTokenSpeed: boolean\n"
+        "  verboseThinking: boolean\n",
+    )
+    replace_once(
+        iface_store,
+        "  setShowTokenSpeed: (show: boolean) => void\n",
+        "  setShowTokenSpeed: (show: boolean) => void\n"
+        "  setVerboseThinking: (verbose: boolean) => void\n",
+    )
+    replace_once(
+        iface_store,
+        "  | 'setShowTokenSpeed'\n",
+        "  | 'setShowTokenSpeed'\n"
+        "  | 'setVerboseThinking'\n",
+    )
+    replace_once(
+        iface_store,
+        "    notificationPosition: getDefaultNotificationPosition(),\n"
+        "    showTokenSpeed: true,\n",
+        "    notificationPosition: getDefaultNotificationPosition(),\n"
+        "    showTokenSpeed: true,\n"
+        "    verboseThinking: false,\n",
+    )
+    replace_once(
+        iface_store,
+        "            notificationPosition: getDefaultNotificationPosition(),\n"
+        "            showTokenSpeed: true,\n",
+        "            notificationPosition: getDefaultNotificationPosition(),\n"
+        "            showTokenSpeed: true,\n"
+        "            verboseThinking: false,\n",
+    )
+    replace_once(
+        iface_store,
+        "        setShowTokenSpeed: (show) => {\n"
+        "          set({ showTokenSpeed: show })\n"
+        "        },\n",
+        "        setShowTokenSpeed: (show) => {\n"
+        "          set({ showTokenSpeed: show })\n"
+        "        },\n"
+        "        setVerboseThinking: (verbose) => {\n"
+        "          set({ verboseThinking: verbose })\n"
+        "        },\n",
+    )
+    replace_once(
+        iface_store,
+        "        showTokenSpeed: state.showTokenSpeed,\n",
+        "        showTokenSpeed: state.showTokenSpeed,\n"
+        "        verboseThinking: state.verboseThinking,\n",
+    )
+    replace_once(
+        iface_store,
+        "          if (typeof state.showTokenSpeed !== 'boolean') {\n"
+        "            state.showTokenSpeed = true\n"
+        "          }\n",
+        "          if (typeof state.showTokenSpeed !== 'boolean') {\n"
+        "            state.showTokenSpeed = true\n"
+        "          }\n"
+        "          if (typeof state.verboseThinking !== 'boolean') {\n"
+        "            state.verboseThinking = false\n"
+        "          }\n",
+    )
+
+    iface_page = JAN / 'web-app/src/routes/settings/interface.tsx'
+    replace_once(
+        iface_page,
+        "    showTokenSpeed,\n"
+        "    setShowTokenSpeed,\n",
+        "    showTokenSpeed,\n"
+        "    setShowTokenSpeed,\n"
+        "    verboseThinking,\n"
+        "    setVerboseThinking,\n",
+    )
+    replace_once(
+        iface_page,
+        "              <CardItem\n"
+        "                title={t('settings:interface.showTokenSpeed')}\n"
+        "                description={t('settings:interface.showTokenSpeedDesc')}\n"
+        "                actions={\n"
+        "                  <Switch\n"
+        "                    checked={showTokenSpeed}\n"
+        "                    onCheckedChange={setShowTokenSpeed}\n"
+        "                  />\n"
+        "                }\n"
+        "              />\n",
+        "              <CardItem\n"
+        "                title={t('settings:interface.showTokenSpeed')}\n"
+        "                description={t('settings:interface.showTokenSpeedDesc')}\n"
+        "                actions={\n"
+        "                  <Switch\n"
+        "                    checked={showTokenSpeed}\n"
+        "                    onCheckedChange={setShowTokenSpeed}\n"
+        "                  />\n"
+        "                }\n"
+        "              />\n"
+        "              <CardItem\n"
+        "                title={t('strixllama:thinking.verboseTitle')}\n"
+        "                description={t('strixllama:thinking.verboseDesc')}\n"
+        "                actions={\n"
+        "                  <Switch\n"
+        "                    checked={verboseThinking}\n"
+        "                    onCheckedChange={setVerboseThinking}\n"
+        "                  />\n"
+        "                }\n"
+        "              />\n",
+    )
+
+    # --- 3b. Clarify experimental inline HTML/SVG toggle label ---
+    en_settings = JAN / 'web-app/src/locales/en/settings.json'
+    replace_once(
+        en_settings,
+        '"renderHtmlArtifacts": "Render HTML & SVG artifacts",',
+        '"renderHtmlArtifacts": "Experimental Inline Rendering of HTML and SVG artifacts",',
+    )
+
+    # --- 3c. Move Download into Settings menu ---
+    routes_file = JAN / 'web-app/src/constants/routes.ts'
+    replace_once(
+        routes_file,
+        "    general: '/settings/general',\n",
+        "    general: '/settings/general',\n"
+        "    downloads: '/settings/downloads',\n",
+    )
+    settings_menu = JAN / 'web-app/src/containers/SettingsMenu.tsx'
+    replace_once(
+        settings_menu,
+        "  IconPaperclip,\n",
+        "  IconDownload,\n"
+        "  IconPaperclip,\n",
+    )
+    replace_once(
+        settings_menu,
+        "    {\n"
+        "      title: 'common:attachments',\n"
+        "      route: route.settings.attachments,\n"
+        "      icon: IconPaperclip,\n"
+        "    },\n",
+        "    {\n"
+        "      title: 'common:attachments',\n"
+        "      route: route.settings.attachments,\n"
+        "      icon: IconPaperclip,\n"
+        "    },\n"
+        "    {\n"
+        "      title: 'strixllama:tabs.downloads',\n"
+        "      route: route.settings.downloads,\n"
+        "      icon: IconDownload,\n"
+        "    },\n",
+    )
+    settings_dl = JAN / 'web-app/src/routes/settings/downloads.tsx'
+    settings_dl_content = (
+        "import { useEffect } from 'react'\n"
+        "import { createFileRoute } from '@tanstack/react-router'\n"
+        "import SettingsMenu from '@/containers/SettingsMenu'\n"
+        "import HeaderPage from '@/containers/HeaderPage'\n"
+        "import { useTranslation } from '@/i18n/react-i18next-compat'\n"
+        "import DownloadsView from '@/components/strixllama/DownloadsView'\n"
+        "import { useModelStore } from '@/components/strixllama/store'\n"
+        "import '@/components/strixllama/strixllama.css'\n"
+        "\n"
+        "export const Route = createFileRoute('/settings/downloads')({\n"
+        "  component: SettingsDownloads,\n"
+        "})\n"
+        "\n"
+        "function SettingsDownloads() {\n"
+        "  const { t } = useTranslation()\n"
+        "  const catalog = useModelStore((s) => s.catalog)\n"
+        "  const loadCatalog = useModelStore((s) => s.loadCatalog)\n"
+        "  useEffect(() => { if (!catalog) void loadCatalog() }, [catalog, loadCatalog])\n"
+        "  return (\n"
+        "    <div className=\"flex flex-col h-svh w-full\">\n"
+        "      <HeaderPage>\n"
+        "        <div className=\"flex items-center gap-2 w-full\">\n"
+        "          <span className=\"font-medium text-base font-studio\">{t('common:settings')}</span>\n"
+        "        </div>\n"
+        "      </HeaderPage>\n"
+        "      <div className=\"flex h-[calc(100%-60px)]\">\n"
+        "        <SettingsMenu />\n"
+        "        <div className=\"p-4 pt-0 w-full overflow-y-auto\">\n"
+        "          <div className=\"mx-auto flex w-full max-w-[1280px] flex-col gap-5 py-2\">\n"
+        "            <DownloadsView />\n"
+        "          </div>\n"
+        "        </div>\n"
+        "      </div>\n"
+        "    </div>\n"
+        "  )\n"
+        "}\n"
+    )
+    if not settings_dl.exists() or settings_dl.read_text(encoding='utf-8') != settings_dl_content:
+        settings_dl.write_text(settings_dl_content, encoding='utf-8', newline='\n')
+
+    # --- 3d. Compact single-line TokenSpeedIndicator (no icon, drops count then t/s on compress) ---
+    tsi = JAN / 'web-app/src/containers/TokenSpeedIndicator.tsx'
+    replace_once(
+        tsi,
+        "    if (showTokenSpeed) {\n"
+        "      return (\n"
+        "        <div className=\"flex items-center gap-2 text-muted-foreground text-xs\">\n"
+        "          {displaySpeed > 0 && (\n"
+        "            <div className=\"flex items-center gap-1\">\n"
+        "              <Gauge size={16} />\n"
+        "              <span>{displaySpeed} tokens/sec</span>\n"
+        "            </div>\n"
+        "          )}\n"
+        "          {displayTokenCount > 0 && (\n"
+        "            <span className=\"text-muted-foreground\">\n"
+        "              ({displayTokenCount} tokens)\n"
+        "            </span>\n"
+        "          )}\n"
+        "        </div>\n"
+        "      )\n"
+        "    }\n",
+        "    if (showTokenSpeed) {\n"
+        "      const detail = [\n"
+        "        rawSpeed > 0 ? `Decode: ${rawSpeed.toFixed(1)} t/s` : '',\n"
+        "        promptSpeed && promptSpeed > 0 ? `Prefill: ${promptSpeed.toFixed(1)} t/s` : '',\n"
+        "        displayTokenCount > 0 ? `Tokens: ${displayTokenCount.toLocaleString()}` : '',\n"
+        "      ].filter(Boolean).join(' · ')\n"
+        "      return (\n"
+        "        <div\n"
+        "          className=\"inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-mono tabular-nums text-muted-foreground text-xs\"\n"
+        "          title={detail || undefined}\n"
+        "        >\n"
+        "          {displaySpeed > 0 && (\n"
+        "            <span className=\"hidden @[330px]:inline\">{displaySpeed} t/s</span>\n"
+        "          )}\n"
+        "          {displayTokenCount > 0 && (\n"
+        "            <span className=\"hidden @[410px]:inline opacity-80\">{displayTokenCount}</span>\n"
+        "          )}\n"
+        "        </div>\n"
+        "      )\n"
+        "    }\n",
+    )
+
+    # --- 3e. PromptProgress: show "Waiting" when queued behind another slot's prefill ---
+    pp = JAN / 'web-app/src/components/PromptProgress.tsx'
+    replace_once(
+        pp,
+        "import { Progress } from '@/components/ui/progress'\n",
+        "import { Progress } from '@/components/ui/progress'\n"
+        "import { useEffect, useState } from 'react'\n"
+        "import { request, type SlotInfo } from '@/components/strixllama/status'\n",
+    )
+    replace_once(
+        pp,
+        "  const label = loadingModel\n"
+        "    ? loadPercentage !== undefined\n"
+        "      ? `Loading ${stageLabel ?? 'model'}: ${loadPercentage}%`\n"
+        "      : 'Loading model…'\n"
+        "    : showReading\n"
+        "      ? `Reading: ${percentage}%`\n"
+        "      : 'Working…'\n",
+        "  const isFallback = !loadingModel && !showReading && !hideIdle\n"
+        "  const [isWaitingSlot, setIsWaitingSlot] = useState(false)\n"
+        "  useEffect(() => {\n"
+        "    if (!isFallback) {\n"
+        "      setIsWaitingSlot(false)\n"
+        "      return\n"
+        "    }\n"
+        "    let disposed = false\n"
+        "    const check = async () => {\n"
+        "      try {\n"
+        "        const r = await request<{ slots: SlotInfo[] | null; waiting?: number }>('slots')\n"
+        "        if (disposed) return\n"
+        "        const queued = (r.waiting ?? 0) > 0\n"
+        "        const otherPrefilling = Boolean(r.slots?.some((s) => s.active && s.generated === 0))\n"
+        "        setIsWaitingSlot(queued || otherPrefilling)\n"
+        "      } catch {\n"
+        "        if (!disposed) setIsWaitingSlot(false)\n"
+        "      }\n"
+        "    }\n"
+        "    void check()\n"
+        "    const timer = setInterval(() => void check(), 1000)\n"
+        "    return () => {\n"
+        "      disposed = true\n"
+        "      clearInterval(timer)\n"
+        "    }\n"
+        "  }, [isFallback])\n\n"
+        "  const label = loadingModel\n"
+        "    ? loadPercentage !== undefined\n"
+        "      ? `Loading ${stageLabel ?? 'model'}: ${loadPercentage}%`\n"
+        "      : 'Loading model…'\n"
+        "    : showReading\n"
+        "      ? `Reading: ${percentage}%`\n"
+        "      : isWaitingSlot\n"
+        "        ? 'Waiting'\n"
+        "        : 'Working…'\n",
+    )
+
+    # --- 4. Live thinking badge & verbose streaming in ChainOfThought + MessageItem ---
+    cot = JAN / 'web-app/src/components/ai-elements/chain-of-thought.tsx'
+    replace_once(
+        cot,
+        "  /** Past-tense verb for the completed state, e.g. \"Worked\". Defaults to \"Thought\". */\n"
+        "  completedVerb?: string\n",
+        "  /** Past-tense verb for the completed state, e.g. \"Worked\". Defaults to \"Thought\". */\n"
+        "  completedVerb?: string\n"
+        "  /** Optional live token/time badge shown beside the streaming label. */\n"
+        "  streamingMeta?: string\n",
+    )
+    replace_once(
+        cot,
+        "    completedVerb = 'Thought',\n"
+        "    children,\n",
+        "    completedVerb = 'Thought',\n"
+        "    streamingMeta,\n"
+        "    children,\n",
+    )
+    replace_once(
+        cot,
+        "            {isStreaming || duration === 0 ? (\n"
+        "              <Shimmer duration={1}>{streamingLabel}</Shimmer>\n"
+        "            ) : title ? (\n",
+        "            {isStreaming || duration === 0 ? (\n"
+        "              <>\n"
+        "                <Shimmer duration={1}>{streamingLabel}</Shimmer>\n"
+        "                {streamingMeta && (\n"
+        "                  <span className=\"font-mono text-xs tabular-nums text-muted-foreground/80\">\n"
+        "                    · {streamingMeta}\n"
+        "                  </span>\n"
+        "                )}\n"
+        "              </>\n"
+        "            ) : title ? (\n",
+    )
+
+    msg = JAN / 'web-app/src/containers/MessageItem.tsx'
+    replace_once(
+        msg,
+        "import { splitReasoningParagraphs } from '@/lib/reasoning'\n",
+        "import { splitReasoningParagraphs } from '@/lib/reasoning'\n"
+        "import { estimateTokens } from '@/components/strixllama/compact'\n"
+        "import { MessageArtifactButtons } from '@/components/strixllama/ArtifactPreviewPane'\n",
+    )
+    replace_once(
+        msg,
+        "  hideActions?: boolean\n",
+        "  hideActions?: boolean\n"
+        "  threadId?: string\n",
+    )
+    replace_once(
+        msg,
+        "    hideActions,\n"
+        "    reasoningContainerRef,\n",
+        "    hideActions,\n"
+        "    threadId,\n"
+        "    reasoningContainerRef,\n",
+    )
+    replace_once(
+        msg,
+        "    const coloredUserBubble = useInterfaceSettings((s) => s.coloredUserBubble)\n",
+        "    const coloredUserBubble = useInterfaceSettings((s) => s.coloredUserBubble)\n"
+        "    const verboseThinking = useInterfaceSettings((s) => s.verboseThinking)\n",
+    )
+    replace_once(
+        msg,
+        "    const persistedDuration = !isStreaming\n"
+        "      ? (metadata?.duration as number | undefined)\n"
+        "      : undefined\n",
+        "    const persistedDuration = !isStreaming\n"
+        "      ? (metadata?.duration as number | undefined)\n"
+        "      : undefined\n\n"
+        "    // Lightweight elapsed timer while reasoning streams for the live header badge.\n"
+        "    const [thinkingElapsedSec, setThinkingElapsedSec] = useState(0)\n"
+        "    const thinkingStartRef = useMemo(() => ({ current: 0 }), [])\n"
+        "    useEffect(() => {\n"
+        "      if (!isStreaming || message.role !== 'assistant') {\n"
+        "        thinkingStartRef.current = 0\n"
+        "        setThinkingElapsedSec(0)\n"
+        "        return\n"
+        "      }\n"
+        "      const hasReasoning = message.parts.some(\n"
+        "        (p) => p.type === CONTENT_TYPE.REASONING && Boolean((p as { text?: string }).text)\n"
+        "      )\n"
+        "      if (!hasReasoning) return\n"
+        "      if (thinkingStartRef.current === 0) thinkingStartRef.current = Date.now()\n"
+        "      const tick = () => {\n"
+        "        setThinkingElapsedSec(Math.max(0, Math.floor((Date.now() - thinkingStartRef.current) / 1000)))\n"
+        "      }\n"
+        "      tick()\n"
+        "      const timer = setInterval(tick, 1000)\n"
+        "      return () => clearInterval(timer)\n"
+        "    }, [isStreaming, message.role, message.parts, thinkingStartRef])\n",
+    )
+    replace_once(
+        msg,
+        "      const visibleEntries =\n"
+        "        groupIsStreaming && meaningful.length > 0\n"
+        "          ? meaningful.filter((e) => {\n"
+        "              if (e === lastMeaningful) return true\n"
+        "              const toolCallId = (e.part as { toolCallId?: string }).toolCallId\n"
+        "              return Boolean(toolCallId && pendingApprovals[toolCallId])\n"
+        "            })\n"
+        "          : entries\n",
+        "      const visibleEntries =\n"
+        "        groupIsStreaming && meaningful.length > 0 && !verboseThinking\n"
+        "          ? meaningful.filter((e) => {\n"
+        "              if (e === lastMeaningful) return true\n"
+        "              const toolCallId = (e.part as { toolCallId?: string }).toolCallId\n"
+        "              return Boolean(toolCallId && pendingApprovals[toolCallId])\n"
+        "            })\n"
+        "          : entries\n",
+    )
+    replace_once(
+        msg,
+        "      const hasDisplayableContent = groupIsStreaming\n"
+        "        ? lastMeaningful?.part.type === CONTENT_TYPE.REASONING &&\n"
+        "          splitReasoningParagraphs(lastMeaningful.part.text ?? '').length >= 2\n"
+        "        : entries.some(\n",
+        "      const hasDisplayableContent = groupIsStreaming\n"
+        "        ? verboseThinking\n"
+        "          ? entries.some(\n"
+        "              (e) =>\n"
+        "                e.part.type === CONTENT_TYPE.REASONING &&\n"
+        "                Boolean(e.part.text && e.part.text.trim())\n"
+        "            )\n"
+        "          : lastMeaningful?.part.type === CONTENT_TYPE.REASONING &&\n"
+        "            splitReasoningParagraphs(lastMeaningful.part.text ?? '').length >= 2\n"
+        "        : entries.some(\n",
+    )
+    replace_once(
+        msg,
+        "      return (\n"
+        "        <ChainOfThought\n"
+        "          key={groupKey}\n"
+        "          className=\"w-full text-muted-foreground\"\n"
+        "          isStreaming={groupIsStreaming}\n"
+        "          duration={persistedDuration}\n"
+        "          shouldCollapse={shouldCollapse}\n"
+        "          forceOpen={forceOpen}\n"
+        "          defaultOpen={hasDisplayableContent && !hasFollowingContent}\n"
+        "        >\n"
+        "          <ChainOfThoughtHeader\n"
+        "            streamingLabel={\n"
+        "              currentStepIsTool ? `${currentToolLabel}...` : 'Thinking'\n"
+        "            }\n"
+        "            completedVerb={hasTools ? 'Worked' : 'Thought'}\n"
+        "          />\n",
+        "      const groupReasoningText = entries\n"
+        "        .filter((e) => e.part.type === CONTENT_TYPE.REASONING && e.part.text)\n"
+        "        .map((e) => String(e.part.text))\n"
+        "        .join('\\n')\n"
+        "      const groupReasoningTokens = groupIsStreaming && groupReasoningText\n"
+        "        ? estimateTokens(groupReasoningText)\n"
+        "        : 0\n"
+        "      const liveThinkingMeta = groupIsStreaming && groupReasoningTokens > 0\n"
+        "        ? `${groupReasoningTokens} tok · ${thinkingElapsedSec}s`\n"
+        "        : undefined\n\n"
+        "      return (\n"
+        "        <ChainOfThought\n"
+        "          key={groupKey}\n"
+        "          className=\"w-full text-muted-foreground\"\n"
+        "          isStreaming={groupIsStreaming}\n"
+        "          duration={persistedDuration}\n"
+        "          shouldCollapse={shouldCollapse}\n"
+        "          forceOpen={forceOpen}\n"
+        "          defaultOpen={hasDisplayableContent && !hasFollowingContent}\n"
+        "        >\n"
+        "          <ChainOfThoughtHeader\n"
+        "            streamingLabel={\n"
+        "              currentStepIsTool ? `${currentToolLabel}...` : 'Thinking'\n"
+        "            }\n"
+        "            completedVerb={hasTools ? 'Worked' : 'Thought'}\n"
+        "            streamingMeta={liveThinkingMeta}\n"
+        "          />\n",
+    )
+    replace_once(
+        msg,
+        "                    // Streaming: show only the current paragraph as a single\n"
+        "                    // active step (bounded height, swaps as each paragraph\n"
+        "                    // completes).\n"
+        "                    if (partIsStreaming) {\n"
+        "                      return (\n"
+        "                        <div\n"
+        "                          key={`${message.id}-r-${partIndex}`}\n"
+        "                          className=\"relative\"\n"
+        "                        >\n"
+        "                          <div\n"
+        "                            ref={reasoningContainerRef}\n"
+        "                            onScroll={onReasoningScroll}\n"
+        "                            className={twMerge(\n"
+        "                              'w-full overflow-auto relative max-h-40',\n"
+        "                              '[scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'\n"
+        "                            )}\n"
+        "                          >\n"
+        "                            <ReasoningActiveStep text={part.text} />\n"
+        "                          </div>\n",
+        "                    // Streaming: in Verbose Thinking mode, stream the full live\n"
+        "                    // reasoning text token-by-token as escaped plain text so the\n"
+        "                    // user can steer early; otherwise show the last completed step.\n"
+        "                    if (partIsStreaming || verboseThinking) {\n"
+        "                      return (\n"
+        "                        <div\n"
+        "                          key={`${message.id}-r-${partIndex}`}\n"
+        "                          className=\"relative\"\n"
+        "                        >\n"
+        "                          <div\n"
+        "                            ref={partIsStreaming ? reasoningContainerRef : undefined}\n"
+        "                            onScroll={partIsStreaming ? onReasoningScroll : undefined}\n"
+        "                            className={twMerge(\n"
+        "                              verboseThinking\n"
+        "                                ? 'w-full overflow-auto relative max-h-72'\n"
+        "                                : 'w-full overflow-auto relative max-h-40',\n"
+        "                              '[scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'\n"
+        "                            )}\n"
+        "                          >\n"
+        "                            {verboseThinking ? (\n"
+        "                              <div\n"
+        "                                dir=\"auto\"\n"
+        "                                className=\"select-text whitespace-pre-wrap wrap-break-word text-sm text-main-view-fg/75\"\n"
+        "                              >\n"
+        "                                {part.text}\n"
+        "                              </div>\n"
+        "                            ) : (\n"
+        "                              <ReasoningActiveStep text={part.text} />\n"
+        "                            )}\n"
+        "                          </div>\n",
+    )
+    replace_once(
+        msg,
+        "    }, [message.parts, isStreaming, isReasoningAtBottom, grounding])\n",
+        "    }, [message.parts, isStreaming, isReasoningAtBottom, grounding, verboseThinking, thinkingElapsedSec])\n",
+    )
+    replace_once(
+        msg,
+        "        {message.role === 'assistant' && !isStreaming && webCitations.length > 0 && (\n"
+        "          <WebSourcesRow citations={webCitations} />\n"
+        "        )}\n",
+        "        {message.role === 'assistant' && !isStreaming && assistantText && (\n"
+        "          <MessageArtifactButtons\n"
+        "            threadId={threadId}\n"
+        "            messageId={message.id}\n"
+        "            text={assistantText}\n"
+        "          />\n"
+        "        )}\n\n"
+        "        {message.role === 'assistant' && !isStreaming && webCitations.length > 0 && (\n"
+        "          <WebSourcesRow citations={webCitations} />\n"
+        "        )}\n",
+    )
+    replace_once(
+        msg,
+        "      const forceOpen = awaitingApproval\n"
+        "      const shouldCollapse = hasFollowingContent || !hasDisplayableContent\n",
+        "      const forceOpen = awaitingApproval\n"
+        "      const shouldCollapse = groupIsStreaming\n"
+        "        ? !hasDisplayableContent\n"
+        "        : verboseThinking\n"
+        "          ? !hasDisplayableContent\n"
+        "          : hasFollowingContent || !hasDisplayableContent\n",
+    )
+    replace_once(
+        msg,
+        "        {/* Message actions for assistant messages (non-tool) */}\n"
+        "        {message.role === 'assistant' && (\n"
+        "            <div className=\"flex items-center gap-2 text-muted-foreground text-xs\">\n"
+        "              {!isStreaming && (\n"
+        "                <span className=\"text-muted-foreground\">\n"
+        "                  {formatDate(createdAt)}\n"
+        "                </span>\n"
+        "              )}\n"
+        "              <div\n"
+        "                className={cn(\n"
+        "                  'flex items-center gap-1',\n"
+        "                  (isStreaming || hideActions) && 'hidden'\n"
+        "                )}\n"
+        "              >\n",
+        "        {/* Message actions for assistant messages (non-tool) */}\n"
+        "        {message.role === 'assistant' && (\n"
+        "            <div className=\"@container flex items-center gap-2 min-w-0 overflow-hidden whitespace-nowrap text-muted-foreground text-xs\">\n"
+        "              {!isStreaming && (\n"
+        "                <span className=\"shrink-0 whitespace-nowrap text-muted-foreground\">\n"
+        "                  {formatDate(createdAt)}\n"
+        "                </span>\n"
+        "              )}\n"
+        "              <div\n"
+        "                className={cn(\n"
+        "                  'flex shrink-0 items-center gap-1',\n"
+        "                  (isStreaming || hideActions) && 'hidden'\n"
+        "                )}\n"
+        "              >\n",
+    )
+
+    # --- 5. ChatInput: T/S + CTX HUD, subdued context-ring button, Verbose toggle (speech bubble), Loop toggle, Ctrl+Enter Steer ---
+    chat = JAN / 'web-app/src/containers/ChatInput.tsx'
+    replace_once(
+        chat,
+        "  IconBrain,\n",
+        "  IconBrain,\n"
+        "  IconMessage,\n"
+        "  IconRepeat,\n",
+    )
+    replace_once(
+        chat,
+        "import { useGeneralSetting } from '@/hooks/useGeneralSetting'\n",
+        "import { useGeneralSetting } from '@/hooks/useGeneralSetting'\n"
+        "import { useInterfaceSettings } from '@/hooks/useInterfaceSettings'\n"
+        "import { ChatTelemetryHud, ContextRingActionButton } from '@/components/strixllama/ChatTelemetry'\n"
+        "import { usePreviewStore } from '@/components/strixllama/previewStore'\n",
+    )
+    replace_once(
+        chat,
+        "  const webSearchEnabled = useWebSearchConfig((s) => s.webSearchEnabled)\n"
+        "  const setWebSearchEnabled = useWebSearchConfig((s) => s.setWebSearchEnabled)\n",
+        "  const webSearchEnabled = useWebSearchConfig((s) => s.webSearchEnabled)\n"
+        "  const setWebSearchEnabled = useWebSearchConfig((s) => s.setWebSearchEnabled)\n"
+        "  const verboseThinking = useInterfaceSettings((s) => s.verboseThinking)\n"
+        "  const setVerboseThinking = useInterfaceSettings((s) => s.setVerboseThinking)\n"
+        "  const visualLoopEnabled = usePreviewStore((s) => (currentThreadId ? Boolean(s.visualLoopByThread[currentThreadId]) : false))\n"
+        "  const setVisualLoop = usePreviewStore((s) => s.setVisualLoop)\n"
+        "  const toolbarRef = useRef<HTMLDivElement | null>(null)\n"
+        "  const leftToolsRef = useRef<HTMLDivElement | null>(null)\n"
+        "  const [hudAvailPx, setHudAvailPx] = useState<number | undefined>(undefined)\n"
+        "  useEffect(() => {\n"
+        "    if (typeof ResizeObserver === 'undefined') return\n"
+        "    const measure = () => {\n"
+        "      const barW = toolbarRef.current?.clientWidth ?? 0\n"
+        "      const leftW = leftToolsRef.current?.clientWidth ?? 0\n"
+        "      if (barW > 0) {\n"
+        "        setHudAvailPx(Math.max(0, barW - leftW - 56))\n"
+        "      }\n"
+        "    }\n"
+        "    measure()\n"
+        "    const ro = new ResizeObserver(measure)\n"
+        "    if (toolbarRef.current) ro.observe(toolbarRef.current)\n"
+        "    if (leftToolsRef.current) ro.observe(leftToolsRef.current)\n"
+        "    return () => ro.disconnect()\n"
+        "  }, [])\n",
+    )
+    replace_once(
+        chat,
+        "  const isModelActive = selectedModel?.id ? activeModels.includes(selectedModel.id) : false\n",
+        "  const isModelActive = selectedModel?.id ? activeModels.includes(selectedModel.id) : false\n"
+        "  const isStrixProvider = selectedProvider === 'strixllama'\n",
+    )
+    replace_once(
+        chat,
+        "        <div className=\"absolute z-20 bg-transparent bottom-0 w-full p-2 \">\n"
+        "          <div className=\"flex justify-between items-center w-full\">\n"
+        "            <div className=\"px-1 flex items-center gap-1 flex-1 min-w-0\">\n"
+        "              <div\n"
+        "                className={cn(\n"
+        "                  'px-1 flex items-center w-full gap-1',\n"
+        "                  isStreaming && 'opacity-50 pointer-events-none'\n"
+        "                )}\n"
+        "              >\n",
+        "        <div className=\"absolute z-20 bg-transparent bottom-0 w-full px-2.5 pb-1 pt-0\">\n"
+        "          <div ref={toolbarRef} className=\"flex justify-between items-end w-full gap-2\">\n"
+        "            <div ref={leftToolsRef} className=\"px-0.5 flex items-center gap-1 shrink-0 pb-1\">\n"
+        "              <div\n"
+        "                className={cn(\n"
+        "                  'flex items-center gap-1 shrink-0',\n"
+        "                  isStreaming && 'opacity-50 pointer-events-none'\n"
+        "                )}\n"
+        "              >\n",
+    )
+    replace_once(
+        chat,
+        "                    <Button variant=\"secondary\" size=\"icon-sm\" className='rounded-full mr-2 mb-1'>\n"
+        "                      <PlusIcon size={18} className=\"text-muted-foreground\" />\n"
+        "                    </Button>\n",
+        "                    <Button variant=\"ghost\" size=\"icon-xs\" className=\"text-muted-foreground hover:text-foreground\">\n"
+        "                      <PlusIcon size={18} className=\"text-muted-foreground\" />\n"
+        "                    </Button>\n",
+    )
+    replace_once(
+        chat,
+        "                if (e.key === 'Enter' && !e.shiftKey && !isComposing) {\n"
+        "                  e.preventDefault()\n"
+        "                  // Submit prompt when Enter is pressed without Shift and prompt is not empty.\n"
+        "                  // If streaming, handleSendMessage will queue the message automatically.\n"
+        "                  if ((prompt.trim() || hasSendableMedia) && !ingestingAny) {\n"
+        "                    handleSendMessage(prompt)\n"
+        "                  }\n"
+        "                  // When Shift+Enter is pressed, a new line is added (default behavior)\n"
+        "                }\n",
+        "                if (\n"
+        "                  (e.ctrlKey || e.metaKey) &&\n"
+        "                  e.key === 'Enter' &&\n"
+        "                  !isComposing &&\n"
+        "                  isStreaming &&\n"
+        "                  currentThreadId &&\n"
+        "                  (prompt.trim() || hasSendableMedia) &&\n"
+        "                  !ingestingAny &&\n"
+        "                  onSubmit\n"
+        "                ) {\n"
+        "                  e.preventDefault()\n"
+        "                  const steerText = prompt\n"
+        "                  const steerFiles = attachments\n"
+        "                    .filter((att) => (att.type === 'image' || att.type === 'audio' || att.type === 'video') && att.dataUrl)\n"
+        "                    .map((att) => ({\n"
+        "                      type: 'file',\n"
+        "                      mediaType: att.mimeType ?? (att.type === 'audio' ? (att.audioFormat === 'mp3' ? 'audio/mpeg' : 'audio/wav') : att.type === 'video' ? 'video/mp4' : 'image/jpeg'),\n"
+        "                      url: att.dataUrl!,\n"
+        "                    }))\n"
+        "                  setPrompt('')\n"
+        "                  clearAttachmentsForThread(attachmentsKey)\n"
+        "                  useMessageQueue.getState().clearQueue(currentThreadId)\n"
+        "                  stopStreaming(currentThreadId)\n"
+        "                  setTimeout(() => {\n"
+        "                    onSubmit(steerText, steerFiles.length > 0 ? steerFiles : undefined)\n"
+        "                  }, 40)\n"
+        "                  return\n"
+        "                }\n"
+        "                if (e.key === 'Enter' && !e.shiftKey && !isComposing) {\n"
+        "                  e.preventDefault()\n"
+        "                  // Submit prompt when Enter is pressed without Shift and prompt is not empty.\n"
+        "                  // If streaming, handleSendMessage will queue the message automatically.\n"
+        "                  if ((prompt.trim() || hasSendableMedia) && !ingestingAny) {\n"
+        "                    handleSendMessage(prompt)\n"
+        "                  }\n"
+        "                  // When Shift+Enter is pressed, a new line is added (default behavior)\n"
+        "                }\n",
+    )
+    replace_once(
+        chat,
+        "                {!effectiveAgentMode &&\n"
+        "                  (selectedProvider === 'llamacpp' ||\n",
+        "                </div>\n\n"
+        "                {!effectiveAgentMode && isStrixProvider && (\n"
+        "                  <Tooltip>\n"
+        "                    <TooltipTrigger asChild>\n"
+        "                      <Button\n"
+        "                        variant=\"ghost\"\n"
+        "                        size=\"icon-xs\"\n"
+        "                        aria-label={t(verboseThinking ? 'strixllama:thinking.verboseOn' : 'strixllama:thinking.verboseOff')}\n"
+        "                        className={cn(verboseThinking && 'text-[var(--rl-green)]')}\n"
+        "                        onClick={() => setVerboseThinking(!verboseThinking)}\n"
+        "                      >\n"
+        "                        <IconMessage\n"
+        "                          size={18}\n"
+        "                          className={cn(\n"
+        "                            'text-muted-foreground',\n"
+        "                            verboseThinking && 'text-[var(--rl-green)]'\n"
+        "                          )}\n"
+        "                        />\n"
+        "                      </Button>\n"
+        "                    </TooltipTrigger>\n"
+        "                    <TooltipContent>\n"
+        "                      <p>{t(verboseThinking ? 'strixllama:thinking.verboseOn' : 'strixllama:thinking.verboseOff')}</p>\n"
+        "                    </TooltipContent>\n"
+        "                  </Tooltip>\n"
+        "                )}\n\n"
+        "                {!effectiveAgentMode && isStrixProvider && currentThreadId && selectedModel?.capabilities?.includes('tools') && (\n"
+        "                  <Tooltip>\n"
+        "                    <TooltipTrigger asChild>\n"
+        "                      <Button\n"
+        "                        variant=\"ghost\"\n"
+        "                        size=\"icon-xs\"\n"
+        "                        disabled={isStreaming}\n"
+        "                        aria-pressed={visualLoopEnabled}\n"
+        "                        aria-label={t(visualLoopEnabled ? 'strixllama:preview.loopOn' : 'strixllama:preview.loopOff')}\n"
+        "                        className={cn(visualLoopEnabled && 'text-[var(--rl-green)]', isStreaming && 'opacity-50 pointer-events-none')}\n"
+        "                        onClick={() => setVisualLoop(currentThreadId, !visualLoopEnabled)}\n"
+        "                      >\n"
+        "                        <IconRepeat\n"
+        "                          size={18}\n"
+        "                          className={cn(\n"
+        "                            'text-muted-foreground',\n"
+        "                            visualLoopEnabled && 'text-[var(--rl-green)]'\n"
+        "                          )}\n"
+        "                        />\n"
+        "                      </Button>\n"
+        "                    </TooltipTrigger>\n"
+        "                    <TooltipContent>\n"
+        "                      <p>{t(visualLoopEnabled ? 'strixllama:preview.loopOn' : 'strixllama:preview.loopOff')}</p>\n"
+        "                      <p className=\"text-xs text-muted-foreground\">{t('strixllama:preview.loopHint')}</p>\n"
+        "                    </TooltipContent>\n"
+        "                  </Tooltip>\n"
+        "                )}\n\n"
+        "                <div className={cn('flex items-center gap-1 shrink-0', isStreaming && 'opacity-50 pointer-events-none')}>\n"
+        "                {!effectiveAgentMode &&\n"
+        "                  (selectedProvider === 'llamacpp' ||\n",
+    )
+    replace_once(
+        chat,
+        "            <div className=\"flex items-center gap-2\">\n"
+        "              {tokenCounterVisible && tokenCounterCompact && (\n"
+        "                <div className=\"flex-1 flex justify-center\">\n"
+        "                  <TokenCounter messages={threadMessages || []} compact={true} />\n"
+        "                </div>\n"
+        "              )}\n"
+        "\n"
+        "              {isStreaming ? (\n",
+        "            <div className=\"flex items-end gap-2 shrink-0 min-w-0\">\n"
+        "              {isStrixProvider && isStreaming && prompt.trim().length > 0 && (\n"
+        "                <span className=\"hidden sm:inline pb-1 text-[10px] text-muted-foreground/70 whitespace-nowrap\">\n"
+        "                  {t('strixllama:telemetry.steerHint')}\n"
+        "                </span>\n"
+        "              )}\n"
+        "              {!isStrixProvider && tokenCounterVisible && tokenCounterCompact && (\n"
+        "                <div className=\"flex-1 flex justify-center\">\n"
+        "                  <TokenCounter messages={threadMessages || []} compact={true} />\n"
+        "                </div>\n"
+        "              )}\n"
+        "\n"
+        "              {isStrixProvider ? (\n"
+        "                <>\n"
+        "                  <ChatTelemetryHud\n"
+        "                    threadId={currentThreadId}\n"
+        "                    messages={threadMessages || []}\n"
+        "                    availableWidth={hudAvailPx}\n"
+        "                  />\n"
+        "                  <ContextRingActionButton\n"
+        "                    threadId={currentThreadId}\n"
+        "                    messages={threadMessages || []}\n"
+        "                    isStreaming={isStreaming}\n"
+        "                    disabled={(!prompt.trim() && !hasSendableMedia) || ingestingAny}\n"
+        "                    queueLength={queueLength}\n"
+        "                    onSend={() => handleSendMessage(prompt)}\n"
+        "                    onStop={() => {\n"
+        "                      if (!currentThreadId) return\n"
+        "                      const queue = useMessageQueue.getState().getQueue(currentThreadId)\n"
+        "                      if (queue.length > 0) {\n"
+        "                        useMessageQueue.getState().clearQueue(currentThreadId)\n"
+        "                      } else {\n"
+        "                        stopStreaming(currentThreadId)\n"
+        "                      }\n"
+        "                    }}\n"
+        "                  />\n"
+        "                </>\n"
+        "              ) : isStreaming ? (\n",
+    )
+    replace_once(
+        chat,
+        "      {tokenCounterVisible && !tokenCounterCompact && (\n"
+        "        <div className=\"flex-1 w-full flex justify-start px-2\">\n"
+        "          <TokenCounter messages={threadMessages || []} />\n"
+        "        </div>\n"
+        "      )}\n",
+        "      {!isStrixProvider && tokenCounterVisible && !tokenCounterCompact && (\n"
+        "        <div className=\"flex-1 w-full flex justify-start px-2\">\n"
+        "          <TokenCounter messages={threadMessages || []} />\n"
+        "        </div>\n"
+        "      )}\n",
+    )
+
+    # --- 6. ThreadDetail: lazy resizable Side Preview Pane + agentic preview tools ---
+    thread = JAN / 'web-app/src/routes/threads/$threadId.tsx'
+    replace_once(
+        thread,
+        "import { ModelBanner } from '@/components/strixllama/ModelState'\n",
+        "import { ModelBanner } from '@/components/strixllama/ModelState'\n"
+        "import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'\n"
+        "import { ArtifactPreviewPane } from '@/components/strixllama/ArtifactPreviewPane'\n"
+        "import { extractThreadArtifacts, usePreviewStore, type ThreadArtifact } from '@/components/strixllama/previewStore'\n"
+        "import { PREVIEW_TOOL_NAMES, executePreviewTool } from '@/components/strixllama/previewTools'\n",
+    )
+    replace_once(
+        thread,
+        "  const toolApprovalPromises = useRef<Map<string, Promise<boolean>>>(new Map())\n",
+        "  const toolApprovalPromises = useRef<Map<string, Promise<boolean>>>(new Map())\n"
+        "  const threadArtifactsRef = useRef<ThreadArtifact[]>([])\n",
+    )
+    replace_once(
+        thread,
+        "            const approved = ragToolNames.has(toolName) ||\n"
+        "              WEB_TOOL_NAMES.has(toolName)\n"
+        "              ? true\n",
+        "            const approved = ragToolNames.has(toolName) ||\n"
+        "              WEB_TOOL_NAMES.has(toolName) ||\n"
+        "              PREVIEW_TOOL_NAMES.has(toolName)\n"
+        "              ? true\n",
+    )
+    replace_once(
+        thread,
+        "            if (WEB_TOOL_NAMES.has(toolName)) {\n"
+        "              result = await executeWebTool(toolName, toolCall.input)\n"
+        "            } else if (ragToolNames.has(toolName)) {\n",
+        "            if (PREVIEW_TOOL_NAMES.has(toolName)) {\n"
+        "              result = await executePreviewTool(threadId, toolName, toolCall.input as Record<string, unknown>, threadArtifactsRef.current)\n"
+        "            } else if (WEB_TOOL_NAMES.has(toolName)) {\n"
+        "              result = await executeWebTool(toolName, toolCall.input)\n"
+        "            } else if (ragToolNames.has(toolName)) {\n",
+    )
+    replace_once(
+        thread,
+        "        !WEB_TOOL_NAMES.has(toolCall.toolName) &&\n",
+        "        !WEB_TOOL_NAMES.has(toolCall.toolName) &&\n"
+        "        !PREVIEW_TOOL_NAMES.has(toolCall.toolName) &&\n",
+    )
+    replace_once(
+        thread,
+        "  const versionInfoById = useMemo(() => {\n",
+        "  const previewOpenThreadId = usePreviewStore((s) => s.openThreadId)\n"
+        "  const resetPreviewForThread = usePreviewStore((s) => s.resetForThread)\n"
+        "  const isPreviewOpen = previewOpenThreadId === threadId\n"
+        "  useEffect(() => {\n"
+        "    resetPreviewForThread(threadId)\n"
+        "  }, [threadId, resetPreviewForThread])\n"
+        "  const threadArtifacts = useMemo(\n"
+        "    () => extractThreadArtifacts(chatMessages),\n"
+        "    [chatMessages]\n"
+        "  )\n"
+        "  threadArtifactsRef.current = threadArtifacts\n\n"
+        "  const versionInfoById = useMemo(() => {\n",
+    )
+    replace_once(
+        thread,
+        "                    isAnimating={!pendingContinueMessage}\n"
+        "                    hideActions={!!pendingContinueMessage}\n"
+        "                  />\n",
+        "                    isAnimating={!pendingContinueMessage}\n"
+        "                    hideActions={!!pendingContinueMessage}\n"
+        "                    threadId={threadId}\n"
+        "                  />\n",
+    )
+    replace_once(
+        thread,
+        "      <div className=\"flex flex-1 flex-col h-full overflow-hidden\">\n"
+        "        {/* Messages Area */}\n",
+        "      {(() => {\n"
+        "        const chatPane = (\n"
+        "      <div className=\"flex flex-1 flex-col h-full min-w-0 overflow-hidden\">\n"
+        "        {/* Messages Area */}\n",
+    )
+    replace_once(
+        thread,
+        "        {/* Chat Input - Fixed at bottom */}\n"
+        "        <div className=\"py-4 mx-auto w-full max-w-[1280px] px-6\">\n"
+        "          <ChatInput\n"
+        "            model={threadModel}\n"
+        "            onSubmit={handleSubmit}\n"
+        "            onStop={stop}\n"
+        "            chatStatus={effectiveStatus}\n"
+        "          />\n"
+        "        </div>\n"
+        "      </div>\n"
+        "    </div>\n",
+        "        {/* Chat Input - Fixed at bottom */}\n"
+        "        <div className=\"py-4 mx-auto w-full max-w-[1280px] px-6\">\n"
+        "          <ChatInput\n"
+        "            model={threadModel}\n"
+        "            onSubmit={handleSubmit}\n"
+        "            onStop={stop}\n"
+        "            chatStatus={effectiveStatus}\n"
+        "          />\n"
+        "        </div>\n"
+        "      </div>\n"
+        "        )\n"
+        "        if (!isPreviewOpen) return chatPane\n"
+        "        return (\n"
+        "          <PanelGroup direction=\"horizontal\" className=\"flex-1 min-h-0 overflow-hidden\">\n"
+        "            <Panel defaultSize={55} minSize={30} className=\"flex flex-col min-w-0\">\n"
+        "              {chatPane}\n"
+        "            </Panel>\n"
+        "            <PanelResizeHandle className=\"w-1 bg-border/60 transition-colors hover:bg-[var(--rl-green)]/50\" />\n"
+        "            <Panel defaultSize={45} minSize={25} className=\"flex flex-col min-w-0\">\n"
+        "              <ArtifactPreviewPane\n"
+        "                threadId={threadId}\n"
+        "                artifacts={threadArtifacts}\n"
+        "                isStreaming={effectiveStatus === CHAT_STATUS.STREAMING || effectiveStatus === CHAT_STATUS.SUBMITTED}\n"
+        "              />\n"
+        "            </Panel>\n"
+        "          </PanelGroup>\n"
+        "        )\n"
+        "      })()}\n"
+        "    </div>\n",
+    )
 
 
 if __name__ == '__main__':

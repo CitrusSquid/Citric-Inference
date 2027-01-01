@@ -9,7 +9,8 @@ import { getServiceHub } from '@/hooks/useServiceHub'
 import { openAIProviderSettings } from '@/constants/providers'
 import { localStorageKey } from '@/constants/localStorage'
 import { useTranslation } from '@/i18n/react-i18next-compat'
-import { LAST_MODEL_KEY, PROVIDER, autoloadEnabled, endpointOf, request, serverState, useStrixLlamaNetwork, useStrixLlamaStatus, type ServerState } from './status'
+import { LAST_MODEL_KEY, PROVIDER, autoloadEnabled, endpointOf, parseLoadProgressFromLog, request, serverState, useStrixLlamaNetwork, useStrixLlamaStatus, type LogChunk, type ServerState } from './status'
+import { useModelPrefs } from './modelPrefs'
 // Rulith's palette and type for the whole app, loaded with the root route
 import './rulith-theme.css'
 // downloads from the page (a code block's button, a table's CSV) go through the app: see downloads.ts
@@ -77,13 +78,18 @@ export function StrixLlamaSync() {
     return () => { void handler.then(remove => remove()).catch(() => {}) }
   }, [t])
 
+  const setLoadProgress = useStrixLlamaStatus((s) => s.setLoadProgress)
   useEffect(() => {
     let stopped = false
     function poll(read: () => Promise<unknown>) {
       let timer: ReturnType<typeof setTimeout>
       async function tick() {
         try { await read() } catch { /* The status store publishes the read failure. */ }
-        if (!stopped) timer = setTimeout(tick, 3000)
+        if (!stopped) {
+          const cur = useStrixLlamaStatus.getState().status
+          const delay = serverState(cur) === 'loading' ? 1000 : 3000
+          timer = setTimeout(tick, delay)
+        }
       }
       void tick()
       return () => clearTimeout(timer)
@@ -92,11 +98,66 @@ export function StrixLlamaSync() {
     return () => { stopped = true; stopStatus() }
   }, [refresh])
 
+  const liveState = serverState(status)
+  const loadStartPidRef = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (liveState === 'ready') {
+      loadStartPidRef.current = undefined
+      setLoadProgress(100)
+      return
+    }
+    if (liveState !== 'loading') {
+      loadStartPidRef.current = undefined
+      setLoadProgress(0)
+      return
+    }
+    const curPid = status?.identity?.pid
+    if (loadStartPidRef.current !== curPid) {
+      loadStartPidRef.current = curPid
+      setLoadProgress(0)
+    }
+    let disposed = false
+    const pollLog = async () => {
+      try {
+        const r = await request<LogChunk>('logs', { offset: 0 })
+        if (disposed) return
+        const parsed = parseLoadProgressFromLog(r.text)
+        const cur = useStrixLlamaStatus.getState().loadProgress
+        if (parsed !== null) {
+          const next = Math.max(cur, Math.min(96, parsed))
+          if (next !== cur) setLoadProgress(next)
+        } else {
+          // Gentle monotonic creep between initial startup and the first log beat
+          const next = Math.min(12, cur + 1.5)
+          if (next > cur) setLoadProgress(next)
+        }
+      } catch {
+        if (!disposed) {
+          const cur = useStrixLlamaStatus.getState().loadProgress
+          const next = Math.min(92, cur + 0.8)
+          if (next > cur) setLoadProgress(next)
+        }
+      }
+    }
+    void pollLog()
+    const timer = setInterval(() => {
+      const cur = useStrixLlamaStatus.getState().loadProgress
+      if (cur > 0 && cur < 95) {
+        setLoadProgress(Math.min(95, cur + 0.5))
+      }
+      void pollLog()
+    }, 1000)
+    return () => {
+      disposed = true
+      clearInterval(timer)
+    }
+  }, [liveState, status?.identity?.pid, setLoadProgress])
+
   useEffect(() => {
     if (!status || autoloadTried) return
     if (IS_TAURI && getCurrentWebviewWindow().label !== 'main') return
     autoloadTried = true
-    const last = startupModel(status, autoloadEnabled(), localStorage.getItem(LAST_MODEL_KEY))
+    const last = startupModel(status, autoloadEnabled(), useModelPrefs.getState().defaultModelId || localStorage.getItem(LAST_MODEL_KEY))
     if (!last || busy) return
     void request('start', { id: last }).catch(error => {
       useModelStore.setState({ error: String(error) })

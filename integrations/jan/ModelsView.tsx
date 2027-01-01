@@ -13,6 +13,7 @@ import {
   Plus,
   ChevronDown,
   ChevronRight,
+  Star,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -22,6 +23,7 @@ import { useServiceHub } from '@/hooks/useServiceHub'
 import { cn } from '@/lib/utils'
 import { fileName, gb, modelLabel, serverState, useStrixLlamaStatus, type Model } from './status'
 import { useModelStore } from './store'
+import { useModelPrefs } from './modelPrefs'
 import { RowAction, Segments, StatePill, openExternal, useTr } from './parts'
 
 // Where the README lists the model files
@@ -44,20 +46,23 @@ const STORAGE_KEY = 'citric-model-categories-v1'
 
 export const DEFAULT_CATEGORIES: ModelCategory[] = [
   { id: 'mistral-5-nano', name: 'Mistral 5 Nano', builtIn: true },
-  { id: 'qwen-3.8-flash-next', name: 'Qwen 3.8 Flash Next', builtIn: true },
   { id: 'gemma-4-26b-a4b', name: 'Gemma 4 26B A4B', builtIn: true },
   { id: 'gemma-4-31b', name: 'Gemma 4 31B', builtIn: true },
+  { id: 'qwen-3.8-flash-next', name: 'Qwen', builtIn: true },
   { id: 'other', name: 'Other', builtIn: true },
 ]
 
 function detectCategoryId(m: Model): string {
   const hay = `${m.name} ${m.filename} ${m.architecture ?? ''} ${m.path}`.toLowerCase()
   if (/mistral[\s_-]*5[\s_-]*nano|nemochonk/.test(hay)) return 'mistral-5-nano'
-  if (/qwen[\s_-]*3\.8[\s_-]*flash[\s_-]*next|qwen[\s_-]*3\.8/.test(hay)) return 'qwen-3.8-flash-next'
   if (/med[\s_-]*gemma|orion|gemma[\s_-]*4[\s_-]*26b|26b[\s_-]*a4b/.test(hay)) return 'gemma-4-26b-a4b'
   if (/gemma[\s_-]*4[\s_-]*31b|(gemma.*31b)|(31b.*gemma)/.test(hay)) return 'gemma-4-31b'
+  if (/qwen/.test(hay)) return 'qwen-3.8-flash-next'
   return 'other'
 }
+
+const BUILTIN_ORDER = DEFAULT_CATEGORIES.map(c => c.id)
+const BUILTIN_NAMES = new Map(DEFAULT_CATEGORIES.map(c => [c.id, c.name]))
 
 function loadCategoryState(): CategoryState {
   try {
@@ -65,19 +70,21 @@ function loadCategoryState(): CategoryState {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<CategoryState>
       const savedCats = Array.isArray(parsed.categories) ? parsed.categories : []
-      const existingIds = new Set(savedCats.map(c => c.id))
-      const mergedCats = [...savedCats]
-      // Ensure every built-in category exists
-      for (const def of DEFAULT_CATEGORIES) {
-        if (!existingIds.has(def.id)) {
-          if (def.id === 'other') mergedCats.push(def)
-          else {
-            const otherIdx = mergedCats.findIndex(c => c.id === 'other')
-            if (otherIdx >= 0) mergedCats.splice(otherIdx, 0, def)
-            else mergedCats.push(def)
-          }
+      const customCats = savedCats.filter(c => !BUILTIN_NAMES.has(c.id))
+      const mergedCats: ModelCategory[] = [
+        ...DEFAULT_CATEGORIES.filter(c => c.id !== 'other'),
+        ...customCats,
+        ...DEFAULT_CATEGORIES.filter(c => c.id === 'other'),
+      ]
+      // Keep built-in names current (e.g. Qwen 3.8 Flash Next -> Qwen)
+      for (let i = 0; i < mergedCats.length; i++) {
+        const defName = BUILTIN_NAMES.get(mergedCats[i].id)
+        if (defName && mergedCats[i].name !== defName) {
+          mergedCats[i] = { ...mergedCats[i], name: defName, builtIn: true }
         }
       }
+      // Guarantee canonical built-in order stays respected if list is missing entries
+      void BUILTIN_ORDER
       return {
         categories: mergedCats,
         assignments: parsed.assignments && typeof parsed.assignments === 'object' ? parsed.assignments : {},
@@ -123,6 +130,25 @@ export default function ModelsView() {
   const [kind, setKind] = useState('model')
   const [folders, setFolders] = useState(false)
   const [scanning, setScanning] = useState(false)
+  const [favMode, setFavMode] = useState(false)
+  const [favCollapsed, setFavCollapsed] = useState(false)
+  const [openAboutIds, setOpenAboutIds] = useState<Record<string, boolean>>({})
+  const favourites = useModelPrefs(s => s.favourites)
+  const defaultModelId = useModelPrefs(s => s.defaultModelId)
+  const toggleFavourite = useModelPrefs(s => s.toggleFavourite)
+  const setDefaultModel = useModelPrefs(s => s.setDefaultModel)
+
+  // Clicking outside the star toggle or model rows exits favourite-selecting mode
+  useEffect(() => {
+    if (!favMode) return
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('[data-fav-interactive="true"]')) return
+      setFavMode(false)
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [favMode])
 
   const [catState, setCatState] = useState<CategoryState>(() => loadCategoryState())
   const [newCatOpen, setNewCatOpen] = useState(false)
@@ -328,6 +354,18 @@ export default function ModelsView() {
           <FolderOpen className="size-3.5" />
           {tr('models.folders')}
         </Button>
+        <Button
+          size="sm"
+          variant={favMode ? 'default' : 'outline'}
+          className="h-8 w-8 px-0"
+          data-fav-interactive="true"
+          aria-pressed={favMode}
+          aria-label={tr('models.editFavourites')}
+          title={tr('models.editFavourites')}
+          onClick={() => setFavMode(v => !v)}
+        >
+          <Star className={cn('size-3.5', favMode && 'fill-current')} />
+        </Button>
         <Button size="sm" variant="outline" className="h-8" disabled={scanning} onClick={() => void rescan()}>
           <RefreshCw className={cn('size-3.5', scanning && 'animate-spin')} />
           {tr('models.rescan')}
@@ -341,6 +379,154 @@ export default function ModelsView() {
         </div>
       ) : (
         <div className="flex flex-col gap-5">
+          {(() => {
+            const favList = filtered.filter(m => favourites.includes(m.id))
+            if (favList.length === 0 && query.trim()) return null
+            return (
+              <section key="__favourites__">
+                <div className="mb-2 flex items-center justify-between gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setFavCollapsed(v => !v)}
+                    className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--rl-label)] hover:text-foreground"
+                  >
+                    {favCollapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                    <Star className="size-3 fill-amber-400 text-amber-400" />
+                    <span>{tr('models.favourites')}</span>
+                    <span className="ml-1 font-normal opacity-80">{favList.length}</span>
+                  </button>
+                  {favList.length > 0 && (
+                    <span className="text-[11px] text-muted-foreground">{gb(favList.reduce((n, m) => n + m.size, 0))}</span>
+                  )}
+                </div>
+                {!favCollapsed && (
+                  <div className="divide-y divide-border rounded-lg border bg-card">
+                    {favList.length === 0 ? (
+                      <div className="px-4 py-4 text-center text-xs text-muted-foreground">
+                        {tr('models.favouritesEmpty')}
+                      </div>
+                    ) : (
+                      favList.map(m => {
+                        const broken = !!(m.error || m.missing?.length)
+                        const isRunning = running === m.path
+                        const isFav = favourites.includes(m.id)
+                        const isDefault = defaultModelId === m.id
+                        const aboutKey = `fav:${m.id}`
+                        const isAboutOpen = !!openAboutIds[aboutKey]
+                        return (
+                          <div
+                            key={aboutKey}
+                            data-fav-interactive={favMode && m.role === 'model' ? 'true' : undefined}
+                            onClick={favMode && m.role === 'model' ? () => toggleFavourite(m.id) : undefined}
+                            className={cn(
+                              'flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-3 transition-colors',
+                              favMode && m.role === 'model' && 'cursor-pointer hover:bg-accent/40',
+                            )}
+                          >
+                            {isRunning ? (
+                              <CircleDot className="size-3.5 shrink-0 text-[var(--rl-green)]" />
+                            ) : (
+                              <Circle className={cn('size-3.5 shrink-0', broken ? 'text-destructive' : 'text-muted-foreground/60')} />
+                            )}
+                            <div className="min-w-48 flex-1">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="truncate text-[13px] font-medium text-foreground" title={m.name}>
+                                  {m.name}
+                                </span>
+                                {m.quant && (
+                                  <span className="shrink-0 rounded border px-1.5 font-mono text-[11px] leading-5 text-muted-foreground">
+                                    {m.quant}
+                                  </span>
+                                )}
+                                {isDefault && (
+                                  <span className="shrink-0 rounded border border-[var(--rl-green)]/40 bg-[var(--rl-green-soft)] px-1.5 text-[10px] leading-4 text-[var(--rl-green)]">
+                                    {tr('models.default')}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 truncate text-xs text-muted-foreground" title={m.path}>
+                                {[gb(m.size), (m.shards ?? 1) > 1 ? tr('models.shards', { count: m.shards }) : null, m.filename]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                              {(m.architecture === 'nemochonk' || m.architecture === 'muse-glimmer') && (
+                                <div className="mt-1 text-xs text-muted-foreground">
+                                  <button
+                                    type="button"
+                                    data-fav-interactive="true"
+                                    onClick={e => { e.stopPropagation(); setOpenAboutIds(prev => ({ ...prev, [aboutKey]: !prev[aboutKey] })) }}
+                                    className="flex w-full items-center justify-between gap-2 text-left hover:text-foreground"
+                                  >
+                                    <span>{tr('config.about')}</span>
+                                    <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', isAboutOpen && 'rotate-180')} />
+                                  </button>
+                                  {isAboutOpen && (
+                                    <p className="mt-1.5 leading-relaxed">
+                                      {tr(m.architecture === 'nemochonk' ? 'config.nemo.card' : 'config.glimmer.card')}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                            <div className="ml-auto flex shrink-0 items-center gap-3">
+                              {favMode && m.role === 'model' ? (
+                                <>
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant={isDefault ? 'default' : 'outline'}
+                                    className="h-6"
+                                    data-fav-interactive="true"
+                                    onClick={e => { e.stopPropagation(); setDefaultModel(m.id) }}
+                                  >
+                                    {isDefault ? tr('models.default') : tr('models.setDefault')}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="icon-xs"
+                                    variant="ghost"
+                                    data-fav-interactive="true"
+                                    aria-label={tr('models.favourites')}
+                                    onClick={e => { e.stopPropagation(); toggleFavourite(m.id) }}
+                                  >
+                                    <Star className={cn('size-4', isFav ? 'fill-amber-400 text-amber-400' : 'text-muted-foreground')} />
+                                  </Button>
+                                </>
+                              ) : (
+                                <>
+                                  {broken ? (
+                                    <span className="text-xs text-destructive" title={m.error || m.missing?.join(', ')}>
+                                      {tr('models.incomplete')}
+                                    </span>
+                                  ) : isRunning ? (
+                                    <StatePill state={serverState(status)} />
+                                  ) : null}
+                                  {m.role === 'model' && !broken && (
+                                    <>
+                                      {!isRunning && (
+                                        <RowAction
+                                          disabled={busy || !status?.runtime_available}
+                                          onClick={() => void loadModel(m)}
+                                        >
+                                          {status?.identity ? tr('models.switch') : tr('actions.load')}
+                                        </RowAction>
+                                      )}
+                                      <RowAction onClick={() => void configure(m)}>{tr('models.configure')}</RowAction>
+                                    </>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+                )}
+              </section>
+            )
+          })()}
+
           {catState.categories.map(cat => {
             const list = grouped.get(cat.id) || []
             const isCollapsed = !!catState.collapsed[cat.id]
@@ -409,10 +595,16 @@ export default function ModelsView() {
                         const isRunning = running === m.path
                         const isDragging = dragModelId === m.id
                         const isBeforeTarget = dropTarget?.catId === cat.id && dropTarget?.beforeModelId === m.id
+                        const isFav = favourites.includes(m.id)
+                        const isDefault = defaultModelId === m.id
+                        const aboutKey = `${cat.id}:${m.id}`
+                        const isAboutOpen = !!openAboutIds[aboutKey]
                         return (
                           <div
                             key={m.id}
-                            draggable
+                            draggable={!favMode}
+                            data-fav-interactive={favMode && m.role === 'model' ? 'true' : undefined}
+                            onClick={favMode && m.role === 'model' ? () => toggleFavourite(m.id) : undefined}
                             onDragStart={e => handleDragStart(e, m.id)}
                             onDragEnd={handleDragEnd}
                             onDragOver={e => {
@@ -427,6 +619,7 @@ export default function ModelsView() {
                             onDrop={e => handleDrop(e, cat.id, m.id)}
                             className={cn(
                               'flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-3 transition-opacity',
+                              favMode && m.role === 'model' && 'cursor-pointer hover:bg-accent/40',
                               isDragging && 'opacity-40',
                               isBeforeTarget && 'border-t-2 border-t-[var(--rl-blue)]',
                             )}
@@ -452,6 +645,11 @@ export default function ModelsView() {
                                     {m.quant}
                                   </span>
                                 )}
+                                {isDefault && (
+                                  <span className="shrink-0 rounded border border-[var(--rl-green)]/40 bg-[var(--rl-green-soft)] px-1.5 text-[10px] leading-4 text-[var(--rl-green)]">
+                                    {tr('models.default')}
+                                  </span>
+                                )}
                               </div>
                               <div className="mt-0.5 truncate text-xs text-muted-foreground" title={m.path}>
                                 {[gb(m.size), (m.shards ?? 1) > 1 ? tr('models.shards', { count: m.shards }) : null, m.filename]
@@ -459,39 +657,76 @@ export default function ModelsView() {
                                   .join(' · ')}
                               </div>
                               {(m.architecture === 'nemochonk' || m.architecture === 'muse-glimmer') && (
-                                <details className="mt-1 text-xs text-muted-foreground">
-                                  <summary className="cursor-pointer">{tr('config.about')}</summary>
-                                  <p className="mt-2 leading-relaxed">
-                                    {tr(m.architecture === 'nemochonk' ? 'config.nemo.card' : 'config.glimmer.card')}
-                                  </p>
-                                </details>
+                                <div className="mt-1 text-xs text-muted-foreground">
+                                  <button
+                                    type="button"
+                                    data-fav-interactive="true"
+                                    onClick={e => { e.stopPropagation(); setOpenAboutIds(prev => ({ ...prev, [aboutKey]: !prev[aboutKey] })) }}
+                                    className="flex w-full items-center justify-between gap-2 text-left hover:text-foreground"
+                                  >
+                                    <span>{tr('config.about')}</span>
+                                    <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', isAboutOpen && 'rotate-180')} />
+                                  </button>
+                                  {isAboutOpen && (
+                                    <p className="mt-1.5 leading-relaxed">
+                                      {tr(m.architecture === 'nemochonk' ? 'config.nemo.card' : 'config.glimmer.card')}
+                                    </p>
+                                  )}
+                                </div>
                               )}
                             </div>
-                            <div className="ml-auto flex shrink-0 items-center gap-4">
-                              {broken ? (
-                                <span className="text-xs text-destructive" title={m.error || m.missing?.join(', ')}>
-                                  {tr('models.incomplete')}
-                                </span>
-                              ) : isRunning ? (
-                                <StatePill state={serverState(status)} />
-                              ) : (
-                                m.role !== 'model' && (
-                                  <span className="text-xs text-muted-foreground">
-                                    {tr(m.architecture === 'dflash' ? 'config.glimmer.toggle' : `models.role.${m.role}`)}
-                                  </span>
-                                )
-                              )}
-                              {m.role === 'model' && !broken && (
+                            <div className="ml-auto flex shrink-0 items-center gap-3">
+                              {favMode && m.role === 'model' ? (
                                 <>
-                                  {!isRunning && (
-                                    <RowAction
-                                      disabled={busy || !status?.runtime_available}
-                                      onClick={() => void loadModel(m)}
-                                    >
-                                      {status?.identity ? tr('models.switch') : tr('actions.load')}
-                                    </RowAction>
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant={isDefault ? 'default' : 'outline'}
+                                    className="h-6"
+                                    data-fav-interactive="true"
+                                    onClick={e => { e.stopPropagation(); setDefaultModel(m.id) }}
+                                  >
+                                    {isDefault ? tr('models.default') : tr('models.setDefault')}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="icon-xs"
+                                    variant="ghost"
+                                    data-fav-interactive="true"
+                                    aria-label={tr('models.favourites')}
+                                    onClick={e => { e.stopPropagation(); toggleFavourite(m.id) }}
+                                  >
+                                    <Star className={cn('size-4', isFav ? 'fill-amber-400 text-amber-400' : 'text-muted-foreground')} />
+                                  </Button>
+                                </>
+                              ) : (
+                                <>
+                                  {broken ? (
+                                    <span className="text-xs text-destructive" title={m.error || m.missing?.join(', ')}>
+                                      {tr('models.incomplete')}
+                                    </span>
+                                  ) : isRunning ? (
+                                    <StatePill state={serverState(status)} />
+                                  ) : (
+                                    m.role !== 'model' && (
+                                      <span className="text-xs text-muted-foreground">
+                                        {tr(m.architecture === 'dflash' ? 'config.glimmer.toggle' : `models.role.${m.role}`)}
+                                      </span>
+                                    )
                                   )}
-                                  <RowAction onClick={() => void configure(m)}>{tr('models.configure')}</RowAction>
+                                  {m.role === 'model' && !broken && (
+                                    <>
+                                      {!isRunning && (
+                                        <RowAction
+                                          disabled={busy || !status?.runtime_available}
+                                          onClick={() => void loadModel(m)}
+                                        >
+                                          {status?.identity ? tr('models.switch') : tr('actions.load')}
+                                        </RowAction>
+                                      )}
+                                      <RowAction onClick={() => void configure(m)}>{tr('models.configure')}</RowAction>
+                                    </>
+                                  )}
                                 </>
                               )}
                             </div>
@@ -559,7 +794,7 @@ function EmptyCatalog({ onFolders, onRescan, scanning }: { onFolders: () => void
       <p className="mt-1 text-xs text-muted-foreground">{tr('models.emptyBody')}</p>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button size="sm" className="h-8" asChild>
-          <Link to="/strixllama/downloads">
+          <Link to="/settings/downloads">
             <Download className="size-3.5" />
             {tr('models.download')}
           </Link>

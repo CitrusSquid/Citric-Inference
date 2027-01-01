@@ -107,6 +107,8 @@ it('does not offer an unrelated drafter or a thinking-off option for Glimmer', a
 it('explains insufficient Nano memory and shows its embedded head and license', () => {
   plannedModel('nemochonk')
   expect(screen.getByText('strixllama:errors.nano_carve')).toBeVisible()
+  expect(screen.queryByText('strixllama:config.nemo.card')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'strixllama:config.about' }))
   expect(screen.getByText('strixllama:config.nemo.card')).toBeVisible()
   expect(screen.getByRole('button', { name: 'strixllama:config.context.length' })).toBeDisabled()
   expect(screen.getByRole('switch', { name: 'strixllama:config.speculative.mtp' })).toBeChecked()

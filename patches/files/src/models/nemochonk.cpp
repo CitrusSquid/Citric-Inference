@@ -243,7 +243,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     res->t_embd = hidden;
     ggml_tensor * out_w = model.output;
     static const bool q1s_draft_on = !getenv("STRIX_DRAFT_HEAD_Q1S") || atoi(getenv("STRIX_DRAFT_HEAD_Q1S")) != 0;
-    const bool use_q1s_draft = draft && n_tokens == 1 && q1s_draft_on && model.output->type == GGML_TYPE_Q8_0;
+    const bool use_q1s_draft = draft && hidden->ne[1] >= 1 && hidden->ne[1] <= 8 && q1s_draft_on && model.output->type == GGML_TYPE_Q8_0;
     static const bool q4hs_target_on = !getenv("STRIX_HEAD_SCREEN_Q4") || atoi(getenv("STRIX_HEAD_SCREEN_Q4")) != 0;
     const bool out_q4hs_ok = model.output->type == GGML_TYPE_Q8_0 || model.output->type == GGML_TYPE_BF16;
     const bool use_q4hs_target = !draft && hidden->ne[1] >= 1 && hidden->ne[1] <= 8 && q4hs_target_on && out_q4hs_ok;

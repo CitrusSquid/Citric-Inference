@@ -162,13 +162,46 @@ export const describeError = (e: unknown, tr: (key: string, options?: Record<str
   return text
 }
 
-type State = { status?: Status; error: string; refresh: () => Promise<Status | undefined> }
+export function parseLoadProgressFromLog(logText: string): number | null {
+  if (!logText) return null
+  let best: number | null = null
+  const bump = (value: number) => {
+    if (best === null || value > best) best = value
+  }
+  const weightRe = /loading weights:\s*([\d.]+)\s+of\s+([\d.]+)\s*GiB/gi
+  let match: RegExpExecArray | null
+  let lastWeightIndex = -1
+  while ((match = weightRe.exec(logText)) !== null) {
+    lastWeightIndex = match.index
+    const done = Number(match[1])
+    const total = Number(match[2])
+    if (Number.isFinite(done) && Number.isFinite(total) && total > 0) {
+      bump(Math.min(85, Math.max(4, (done / total) * 85)))
+    }
+  }
+  const tail = lastWeightIndex >= 0 ? logText.slice(lastWeightIndex) : logText
+  if (/load_tensors:/i.test(logText)) bump(20)
+  if (/graph_reserve|kv_cache|llama_context:/i.test(tail)) bump(89)
+  if (/warming up/i.test(tail)) bump(94)
+  if (/starting the main loop|server is listening/i.test(tail)) bump(98)
+  return best
+}
+
+type State = {
+  status?: Status
+  error: string
+  loadProgress: number
+  setLoadProgress: (pct: number) => void
+  refresh: () => Promise<Status | undefined>
+}
 
 // The manager's status, polled once for the whole app by StrixLlamaSync and read by every view, the
 // sidebar dot and the chat header, so they share one poll instead of each running its own.
 export const useStrixLlamaStatus = create<State>((set) => ({
   status: undefined,
   error: '',
+  loadProgress: 0,
+  setLoadProgress: (pct) => set({ loadProgress: Math.max(0, Math.min(100, pct)) }),
   refresh: async () => {
     try {
       const status = await request<Status>('status')

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 namespace {
@@ -63,6 +64,41 @@ static float q4hs_sigma_env() {
         return k > 0.0f ? k : 6.0f;
     }();
     return v;
+}
+
+static bool q4hs_nt_load_env() {
+    static const bool v = [] {
+        const char * s = getenv("STRIX_Q4HS_NT");
+        if (!s || !*s) s = getenv("STRIX_NT_LOAD");
+        return !s || !*s || atoi(s) != 0;
+    }();
+    return v;
+}
+
+typedef uint32_t q4hs_u32x4 __attribute__((ext_vector_type(4)));
+
+template <bool NT>
+__device__ __forceinline__ _Float16 q4hs_load_f16(const _Float16 * p) {
+#if defined(__clang__)
+    if constexpr (NT) {
+        const uint16_t raw = __builtin_nontemporal_load((const uint16_t *) p);
+        _Float16 out;
+        memcpy(&out, &raw, sizeof(out));
+        return out;
+    }
+#endif
+    return *p;
+}
+
+template <bool NT>
+__device__ __forceinline__ uint4 q4hs_load_u4(const uint8_t * p) {
+#if defined(__clang__)
+    if constexpr (NT) {
+        const q4hs_u32x4 v = __builtin_nontemporal_load((const q4hs_u32x4 *) p);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+#endif
+    return *(const uint4 *) p;
 }
 
 __device__ __forceinline__ float q4hs_wave_sum(float v) {
@@ -337,8 +373,8 @@ static __global__ void __launch_bounds__(256) q4hs_prep_kernel(
     }
 }
 
-// Pass 1 (templated TB for T = 1, 2, 3, 4): read Q4_G32 ONCE across all TB tokens.
-template <int TB>
+// Pass 1 (templated TB for T = 1..8): read Q4_G32 ONCE across all TB tokens.
+template <int TB, bool NT>
 static __global__ void __launch_bounds__(256) q4hs_scan_kernel(
         const uint8_t * __restrict__ d_qs,
         const _Float16 * __restrict__ d_sc,
@@ -361,8 +397,8 @@ static __global__ void __launch_bounds__(256) q4hs_scan_kernel(
         const uint8_t  * row_qs = d_qs + (size_t) r * (size_t) n_groups * 16;
         const _Float16 * row_sc = d_sc + (size_t) r * (size_t) n_groups;
         for (int g = lane; g < n_groups; g += 32) {
-            const float sf = (float) row_sc[g];
-            const uint4 qv = *(const uint4 *) (row_qs + (size_t) g * 16);
+            const float sf = (float) q4hs_load_f16<NT>(row_sc + g);
+            const uint4 qv = q4hs_load_u4<NT>(row_qs + (size_t) g * 16);
             const uint32_t qw[4] = { qv.x, qv.y, qv.z, qv.w };
             float bsum[TB];
 #pragma unroll
@@ -426,6 +462,7 @@ static __global__ void __launch_bounds__(256) q4hs_scan_kernel(
 }
 
 // Generic Pass 1 for T = 4..8 (single-token grid dim y so no register blowup).
+template <bool NT>
 static __global__ void __launch_bounds__(256) q4hs_scan_generic_kernel(
         const uint8_t * __restrict__ d_qs,
         const _Float16 * __restrict__ d_sc,
@@ -447,8 +484,8 @@ static __global__ void __launch_bounds__(256) q4hs_scan_generic_kernel(
         const _Float16 * row_sc = d_sc + (size_t) r * (size_t) n_groups;
         const float * xt = x + (size_t) t * (size_t) K;
         for (int g = lane; g < n_groups; g += 32) {
-            const float sf = (float) row_sc[g];
-            const uint4 qv = *(const uint4 *) (row_qs + (size_t) g * 16);
+            const float sf = (float) q4hs_load_f16<NT>(row_sc + g);
+            const uint4 qv = q4hs_load_u4<NT>(row_qs + (size_t) g * 16);
             const uint32_t qw[4] = { qv.x, qv.y, qv.z, qv.w };
             const float * xb = xt + g * 32;
             float bsum = 0.0f;
@@ -622,9 +659,9 @@ void ggml_cuda_head_screen_q4_prepare(ggml_backend_cuda_context & ctx, const ggm
         std::lock_guard<std::mutex> lock(g_q4hs_mutex);
         g_q4hs_heads[w->data] = e;
     }
-    fprintf(stderr, "Q4HS_HEAD built: type=%s N=%d K=%d (%.1f MiB Q4_G32+rad, %.1f MiB scratch, %.1f ms, margin=%.1f)\n",
+    fprintf(stderr, "Q4HS_HEAD built: type=%s N=%d K=%d (%.1f MiB Q4_G32+rad, %.1f MiB scratch, %.1f ms, margin=%.1f, nt=%d)\n",
             ggml_type_name(w->type), N, K, (qs_bytes + sc_bytes + rad_bytes) / (1024.0 * 1024.0),
-            cands_bytes / (1024.0 * 1024.0), ms, q4hs_margin_env());
+            cands_bytes / (1024.0 * 1024.0), ms, q4hs_margin_env(), q4hs_nt_load_env() ? 1 : 0);
 }
 
 bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
@@ -654,16 +691,29 @@ bool ggml_cuda_mul_mat_head_screen_q4(ggml_backend_cuda_context & ctx,
     const float sigma  = q4hs_sigma_env();
 
     q4hs_prep_kernel<<<T, 256, 0, stream>>>(x, e.d_xnorm, e.d_max_lb, e.d_count, e.K, sigma);
-    if (T == 1) {
-        q4hs_scan_kernel<1><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
-    } else if (T == 2) {
-        q4hs_scan_kernel<2><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
-    } else if (T == 3) {
-        q4hs_scan_kernel<3><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
-    } else if (T == 4) {
-        q4hs_scan_kernel<4><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
+    static const bool force_generic = getenv("STRIX_HEAD_SCREEN_GENERIC") && atoi(getenv("STRIX_HEAD_SCREEN_GENERIC")) != 0;
+    auto launch_scan = [&](auto nt_tag) {
+        constexpr bool NT = decltype(nt_tag)::value;
+        if (force_generic) {
+            q4hs_scan_generic_kernel<NT><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
+        } else {
+            switch (T) {
+                case 1: q4hs_scan_kernel<1, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 2: q4hs_scan_kernel<2, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 3: q4hs_scan_kernel<3, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 4: q4hs_scan_kernel<4, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 5: q4hs_scan_kernel<5, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 6: q4hs_scan_kernel<6, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 7: q4hs_scan_kernel<7, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                case 8: q4hs_scan_kernel<8, NT><<<(e.N + 7) / 8, 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+                default: q4hs_scan_generic_kernel<NT><<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K); break;
+            }
+        }
+    };
+    if (q4hs_nt_load_env()) {
+        launch_scan(std::true_type{});
     } else {
-        q4hs_scan_generic_kernel<<<dim3((e.N + 7) / 8, T), 256, 0, stream>>>(e.d_qs, e.d_sc, e.d_rad, x, e.d_xnorm, out, e.d_max_lb, e.N, e.n_groups, e.K);
+        launch_scan(std::false_type{});
     }
     q4hs_filter_kernel<<<dim3((e.N + 255) / 256, T), 256, 0, stream>>>(out, e.d_rad, e.d_xnorm, e.d_max_lb, e.d_count, e.d_cands, e.N, margin);
     constexpr int Q4HS_RESCORE_GRID = 160; // 4 WGs/CU on Strix Halo (40 CUs); grid-stride avoids 147K empty blocks

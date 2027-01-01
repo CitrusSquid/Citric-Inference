@@ -49,6 +49,8 @@
     "noModel": "No model files",
     "switchLabel": "Run a model",
     "switchNote": "The loaded model is unloaded first",
+    "noFavourites": "No favourite models yet",
+    "pickInLibrary": "Star models in Model › Library",
     "update": "New version",
     "updating": "Updating {{pct}}%",
     "updateTitle": "Citric Inference {{version}} is available"
@@ -61,11 +63,12 @@
   "tabs": {
     "models": "Library",
     "configuration": "Configuration",
-    "logs": "Logs",
+    "logs": "Status",
     "downloads": "Download"
   },
   "actions": {
     "load": "Load model",
+    "loadShort": "Load",
     "unload": "Unload",
     "reload": "Reload model",
     "retry": "Try again",
@@ -82,7 +85,7 @@
   "notice": {
     "loading": "Loading {{model}}…",
     "loaded": "{{model}} is ready",
-    "loadFailed": "The model failed to load. Details are under Model › Logs.",
+    "loadFailed": "The model failed to load. Details are under Model › Status.",
     "saved": "Settings saved. They apply the next time the model loads.",
     "savedRunning": "Settings saved. Reload the model to apply them.",
     "headMerged": "Draft head combined with the shared draft: {{files}}. It is now the preferred draft.",
@@ -161,7 +164,12 @@
     "dragToReorder": "Drag to reorder or move between categories",
     "dropHere": "Drop a model here",
     "categoryEmpty": "No models in this category.",
-    "categoryExists": "A category with that name already exists."
+    "categoryExists": "A category with that name already exists.",
+    "favourites": "Favourites",
+    "favouritesEmpty": "Click the star button above to star favourite models.",
+    "editFavourites": "Edit favourites & default model",
+    "default": "Default",
+    "setDefault": "Set default"
   },
   "config": {
     "noModel": "No model to configure yet. Add a model folder under Library.",
@@ -619,5 +627,56 @@
     "notInLibrary": "Every file is here, but not in a Library folder: add its folder under Library › Folders",
     "otherDownloads": "To download another version, pick it under Download options. To download a different model, search Hugging Face on the left.",
     "otherDownloadsSearch": "To download a different model, search Hugging Face on the left, or paste a repository link."
+  },
+  "telemetry": {
+    "decode": "Decode",
+    "prefill": "Prefill (PP)",
+    "context": "Context window",
+    "used": "Used",
+    "remaining": "Remaining",
+    "prompt": "Prompt",
+    "completion": "Completion",
+    "compactNote": "Auto-compacts at 80% (tick mark on ring)",
+    "send": "Send message",
+    "sendWithCtx": "Send message · {{pct}}% context used",
+    "stop": "Stop generating",
+    "clearQueue": "Clear {{count}} queued message(s)",
+    "steerHint": "Ctrl+Enter to stop & steer"
+  },
+  "thinking": {
+    "verboseTitle": "Verbose thinking stream",
+    "verboseDesc": "Stream the model's live thoughts token-by-token as soon as generation starts so you can watch and steer early.",
+    "verboseOn": "Verbose thinking: On (click to collapse live thoughts)",
+    "verboseOff": "Verbose thinking: Off (click to stream live thoughts)"
+  },
+  "preview": {
+    "title": "Preview",
+    "openLabel": "Preview {{type}}{{num}}",
+    "tabPreview": "Preview",
+    "tabCode": "Code",
+    "version": "Artifact version",
+    "offline": "Offline",
+    "reload": "Reload preview",
+    "download": "Download file",
+    "close": "Close preview",
+    "empty": "Select an HTML or SVG block in the conversation to preview it offline.",
+    "backdrop": {
+      "light": "Light",
+      "dark": "Dark",
+      "checker": "Grid"
+    },
+    "inspect": "Inspect & Fix",
+    "inspectMode": "Inspect mode",
+    "modeOnce": "1 pass",
+    "modeAuto": "Auto (3)",
+    "stopInspect": "Stop ({{pass}}/{{max}})",
+    "inspectVisionHint": "Capture screenshot + console/layout diagnostics and ask the model to fix issues (web tools disabled)",
+    "inspectDiagOnlyHint": "Send console/layout diagnostics and ask the model to fix issues (load vision projector for screenshots; web tools disabled)",
+    "looksGood": "Inspection passed: model reported no visual or runtime issues.",
+    "sendToChat": "Send screenshot to chat",
+    "sentToChat": "Screenshot attached to chat",
+    "loopOn": "Visual preview loop (Active)",
+    "loopOff": "Visual preview loop",
+    "loopHint": "Let the model edit HTML/SVG in place and take screenshots to verify"
   }
 }

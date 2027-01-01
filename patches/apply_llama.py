@@ -1611,6 +1611,20 @@ ggml_status llama_context::graph_compute_with_sched(
             draft_cache_invalidate(false);
             res->reset();
 '''),
+        ('            static const bool dgc_on = !getenv("STRIX_DRAFT_GRAPH_CACHE") || atoi(getenv("STRIX_DRAFT_GRAPH_CACHE")) != 0;\n            use_draft_graph_cache = dgc_on && (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.hparams.n_layer() <= 8);\n',
+         '            static const bool dgc_on     = !getenv("STRIX_DRAFT_GRAPH_CACHE") || atoi(getenv("STRIX_DRAFT_GRAPH_CACHE")) != 0;\n            static const bool tgt_dgc_on = !getenv("STRIX_TGT_GRAPH_CACHE")   || atoi(getenv("STRIX_TGT_GRAPH_CACHE"))   != 0;\n            use_draft_graph_cache = dgc_on && (tgt_dgc_on || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.hparams.n_layer() <= 8);\n'),
+        ('        slot.active     = false;\n        slot.n_tokens   = 0;\n',
+         '        slot.active     = false;\n        slot.last_used  = 0;\n        slot.n_tokens   = 0;\n'),
+        ('    draft_cache_lru = 0;\n',
+         '    draft_cache_tick = 0;\n'),
+        ('            draft_cache_lru = hit ^ 1;\n',
+         '            slot.last_used = ++draft_cache_tick;\n'),
+        ('                if (!draft_cache[s].active) { dst_s = s; break; }\n',
+         '                if (draft_cache[s].active &&\n                        draft_cache[s].n_tokens == (int32_t) ubatch.n_tokens &&\n                        draft_cache[s].has_output == want_out) {\n                    dst_s = s;\n                    break;\n                }\n'),
+        ('            if (dst_s < 0) { dst_s = draft_cache_lru; }\n            draft_cache_lru = dst_s ^ 1;\n',
+         '            if (dst_s < 0) {\n                for (int s = 0; s < DRAFT_CACHE_SLOTS; ++s) {\n                    if (!draft_cache[s].active) { dst_s = s; break; }\n                }\n            }\n            if (dst_s < 0) {\n                dst_s = 0;\n                uint64_t oldest = draft_cache[0].last_used;\n                for (int s = 1; s < DRAFT_CACHE_SLOTS; ++s) {\n                    if (draft_cache[s].last_used < oldest) {\n                        oldest = draft_cache[s].last_used;\n                        dst_s = s;\n                    }\n                }\n            }\n'),
+        ('            slot.active     = true;\n            slot.n_tokens   = (int32_t) ubatch.n_tokens;\n',
+         '            slot.active     = true;\n            slot.last_used  = ++draft_cache_tick;\n            slot.n_tokens   = (int32_t) ubatch.n_tokens;\n'),
     ],
     os.path.join(tree, "src", "llama-context.h"): [
         ('''    float * get_embeddings_nextn();
@@ -1671,6 +1685,12 @@ ggml_status llama_context::graph_compute_with_sched(
 
     // host buffer for the model output (logits and embeddings)
 '''),
+        ('        bool                   active     = false;\n    };\n',
+         '        bool                   active     = false;\n        uint64_t               last_used  = 0;\n    };\n'),
+        ('    static constexpr int DRAFT_CACHE_SLOTS = 2;\n',
+         '    static constexpr int DRAFT_CACHE_SLOTS = 6;\n'),
+        ('    int                  draft_cache_lru       = 0;\n',
+         '    uint64_t             draft_cache_tick      = 0;\n'),
     ],
     os.path.join(tree, "src", "llama-cparams.h"): [
         ('''    int32_t  nextn_layer_offset = 0;

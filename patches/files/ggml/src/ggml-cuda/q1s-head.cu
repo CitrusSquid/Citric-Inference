@@ -30,17 +30,28 @@ constexpr int Q1S_MAX_CANDS       = Q1S_TOTAL_WAVES * Q1S_TOP_PER_WAVE;    // 20
 struct q1s_head_entry {
     int        device       = -1;
     bool       v2           = false;
+    bool       two_stage    = false;
     int        N            = 0;
     int        K            = 0;
     int        K_sketch     = 0;
     int        n_words      = 0;  // K_sketch / 32
     int        n_chunks     = 0;
     int        n_cands      = 0;
+    int        n_cands_s1   = 0;
     uint32_t * d_signs      = nullptr;  // V1 layout
     uint2    * d_signs_pair = nullptr;  // V2 layout: [n_chunks][n_words][1024]
     int32_t  * d_col_idx    = nullptr;  // V2 sorted top-energy column indices [K_sketch]
     float    * d_scales     = nullptr;
     int32_t  * d_cands      = nullptr;
+    // 2-stage 512+1024 MALL-resident buffers
+    uint2    * d_signs_s1   = nullptr;  // [n_chunks][16][1024] (16.0 MiB at N=262144)
+    uint32_t * d_signs_s2   = nullptr;  // [N][32] row-major (32.0 MiB at N=262144)
+    int32_t  * d_col_idx_s1 = nullptr;  // [512]
+    int32_t  * d_col_idx_s2 = nullptr;  // [1024]
+    float    * d_scales_s1  = nullptr;  // [N] (1.0 MiB)
+    float    * d_scales_s2  = nullptr;  // [N] (1.0 MiB)
+    int32_t  * d_cands_s1   = nullptr;  // [Q1S_MAX_T * n_cands_s1]
+    float    * d_scores_s1  = nullptr;  // [Q1S_MAX_T * n_cands_s1]
 };
 
 static std::mutex g_q1s_mutex;
@@ -50,6 +61,19 @@ static bool q1s_v2_env() {
     static const bool v = !getenv("STRIX_Q1S_V2") || atoi(getenv("STRIX_Q1S_V2")) != 0;
     return v;
 }
+
+static bool q1s_2stage_env() {
+    static const bool v = getenv("STRIX_Q1S_2STAGE") && atoi(getenv("STRIX_Q1S_2STAGE")) != 0;
+    return v;
+}
+
+constexpr int Q1S_2S_K1             = 512;
+constexpr int Q1S_2S_W1             = Q1S_2S_K1 / 32;   // 16
+constexpr int Q1S_2S_K2             = 1536;
+constexpr int Q1S_2S_W2             = Q1S_2S_K2 / 32;   // 48
+constexpr int Q1S_2S_TOP_PER_WAVE   = 16;               // 8 waves * 16 = 128 / chunk -> 16384 s1 cands
+constexpr int Q1S_2S_FINAL_PER_WAVE = 4;                // 64 blocks * 8 waves * 4 = 2048 final cands
+constexpr int Q1S_2S_S2_GRID        = 64;
 
 static int q1s_k_sketch_env() {
     static const int v = [] {
@@ -263,6 +287,8 @@ constexpr int Q1S_V2_CHUNK_ROWS = 2048;
 constexpr int Q1S_V2_CHUNK_PAIRS = Q1S_V2_CHUNK_ROWS / 2;  // 1024
 constexpr int Q1S_V2_TOP_PER_CHUNK = 16;
 constexpr int Q1S_V2_GRID = 32;
+constexpr int Q1S_MAX_T = 8;
+constexpr int Q1S_V2_TILE_W = 16;
 
 // One block (8 waves x 32 lanes) per Q8_0 column block (32 columns).
 static __global__ void __launch_bounds__(256) q1s_col_energy_q8_0_kernel(
@@ -507,36 +533,592 @@ static __global__ void __launch_bounds__(Q1S_THREADS) q1s_shortlist_v2_kernel(
     }
 }
 
-static __global__ void __launch_bounds__(256) q1s_fill_neginf_kernel(float * __restrict__ dst, int N) {
-    const int idx = ((int) blockIdx.x * 256 + (int) threadIdx.x) * 4;
-    if (idx + 4 <= N) {
-        *(float4 *) (dst + idx) = make_float4(-1e9f, -1e9f, -1e9f, -1e9f);
-    } else {
-        for (int i = idx; i < N; ++i) dst[i] = -1e9f;
+// Batched V2 shortlist (TB = 2..4): reads d_signs_pair ONCE per tile across all TB tokens
+// using a tiled LDS sign-dot LUT (TB * 4 KB LDS, max 16 KB for TB = 4).
+template <int N_WORDS, int TB>
+static __global__ void __launch_bounds__(Q1S_THREADS) q1s_shortlist_v2_batched_kernel(
+        const uint2 * __restrict__ d_signs_pair,
+        const int32_t * __restrict__ d_col_idx,
+        const float * __restrict__ d_scales,
+        const float * __restrict__ x,
+        int32_t * __restrict__ d_cands,
+        int N, int n_chunks, int n_cands, int K) {
+    static_assert(N_WORDS % Q1S_V2_TILE_W == 0, "N_WORDS must be multiple of Q1S_V2_TILE_W");
+    __shared__ _Float16 s_lut[TB][Q1S_V2_TILE_W][8][16];
+    __shared__ float    s_x_norm_inv[TB];
+    __shared__ float    s_wmax[Q1S_WAVES_PER_WG];
+    __shared__ float    s_bv[Q1S_WAVES_PER_WG];
+    __shared__ int      s_bi[Q1S_WAVES_PER_WG];
+    __shared__ int      s_win_i;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int K_s  = N_WORDS * 32;
+
+    // 1. Compute max|x_t[selected]| once per block for each token t in 0..TB-1.
+    for (int t = 0; t < TB; ++t) {
+        const float * xt = x + (size_t) t * (size_t) K;
+        float local_max = 0.0f;
+        for (int i = tid; i < K_s; i += Q1S_THREADS) {
+            local_max = fmaxf(local_max, fabsf(xt[d_col_idx[i]]));
+        }
+        local_max = q1s_wave_max(local_max);
+        if (lane == 0) s_wmax[wave] = local_max;
+        __syncthreads();
+        if (tid == 0) {
+            float m = 0.0f;
+#pragma unroll
+            for (int w = 0; w < Q1S_WAVES_PER_WG; ++w) m = fmaxf(m, s_wmax[w]);
+            s_x_norm_inv[t] = (m > 1e-12f) ? (1.0f / m) : 0.0f;
+        }
+        __syncthreads();
+    }
+
+    constexpr int TILE_GROUPS = TB * Q1S_V2_TILE_W * 8;
+
+    // 2. Process chunks owned by this block, reading sign pairs ONCE per tile across TB tokens.
+    for (int chunk = (int) blockIdx.x; chunk < n_chunks; chunk += (int) gridDim.x) {
+        const uint2 * chunk_signs = d_signs_pair + (size_t) chunk * (size_t) N_WORDS * (size_t) Q1S_V2_CHUNK_PAIRS;
+        const int r_base = chunk * Q1S_V2_CHUNK_ROWS;
+        float sc[TB][8];
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sc[t][j] = 0.0f;
+        }
+
+        for (int w0 = 0; w0 < N_WORDS; w0 += Q1S_V2_TILE_W) {
+            for (int g = tid; g < TILE_GROUPS; g += Q1S_THREADS) {
+                const int k  = g & 7;
+                const int lw = (g >> 3) & (Q1S_V2_TILE_W - 1);
+                const int t  = g / (Q1S_V2_TILE_W * 8);
+                const int cb = (w0 + lw) * 32 + k * 4;
+                const float inv_m = s_x_norm_inv[t];
+                const float * xt = x + (size_t) t * (size_t) K;
+                const float x0 = xt[d_col_idx[cb + 0]] * inv_m;
+                const float x1 = xt[d_col_idx[cb + 1]] * inv_m;
+                const float x2 = xt[d_col_idx[cb + 2]] * inv_m;
+                const float x3 = xt[d_col_idx[cb + 3]] * inv_m;
+                const float s0 = x0 + x1;
+                const float d0 = x0 - x1;
+                const float s1 = x2 + x3;
+                const float d1 = x2 - x3;
+                s_lut[t][lw][k][ 0] = (_Float16) (-s0 - s1);
+                s_lut[t][lw][k][ 1] = (_Float16) ( d0 - s1);
+                s_lut[t][lw][k][ 2] = (_Float16) (-d0 - s1);
+                s_lut[t][lw][k][ 3] = (_Float16) ( s0 - s1);
+                s_lut[t][lw][k][ 4] = (_Float16) (-s0 + d1);
+                s_lut[t][lw][k][ 5] = (_Float16) ( d0 + d1);
+                s_lut[t][lw][k][ 6] = (_Float16) (-d0 + d1);
+                s_lut[t][lw][k][ 7] = (_Float16) ( s0 + d1);
+                s_lut[t][lw][k][ 8] = (_Float16) (-s0 - d1);
+                s_lut[t][lw][k][ 9] = (_Float16) ( d0 - d1);
+                s_lut[t][lw][k][10] = (_Float16) (-d0 - d1);
+                s_lut[t][lw][k][11] = (_Float16) ( s0 - d1);
+                s_lut[t][lw][k][12] = (_Float16) (-s0 + s1);
+                s_lut[t][lw][k][13] = (_Float16) ( d0 + s1);
+                s_lut[t][lw][k][14] = (_Float16) (-d0 + s1);
+                s_lut[t][lw][k][15] = (_Float16) ( s0 + s1);
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const int p = tid + pass * Q1S_THREADS;
+                const uint2 * col_ptr = chunk_signs + (size_t) w0 * (size_t) Q1S_V2_CHUNK_PAIRS + p;
+#pragma unroll 4
+                for (int lw = 0; lw < Q1S_V2_TILE_W; ++lw) {
+                    const uint2 bits = col_ptr[(size_t) lw * (size_t) Q1S_V2_CHUNK_PAIRS];
+                    const uint32_t b0 = bits.x;
+                    const uint32_t b1 = bits.y;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const uint32_t sh = k * 4;
+                        const uint32_t n0 = (b0 >> sh) & 0xFu;
+                        const uint32_t n1 = (b1 >> sh) & 0xFu;
+#pragma unroll
+                        for (int t = 0; t < TB; ++t) {
+                            sc[t][2 * pass + 0] += (float) s_lut[t][lw][k][n0];
+                            sc[t][2 * pass + 1] += (float) s_lut[t][lw][k][n1];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Apply row scales and select top-16 rows per token.
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int p = tid + pass * Q1S_THREADS;
+            const int r0 = r_base + 2 * p;
+            const int r1 = r0 + 1;
+            const float sr0 = (r0 < N) ? d_scales[r0] : 0.0f;
+            const float sr1 = (r1 < N) ? d_scales[r1] : 0.0f;
+#pragma unroll
+            for (int t = 0; t < TB; ++t) {
+                sc[t][2 * pass + 0] = (r0 < N) ? (sc[t][2 * pass + 0] * sr0) : -1e30f;
+                sc[t][2 * pass + 1] = (r1 < N) ? (sc[t][2 * pass + 1] * sr1) : -1e30f;
+            }
+        }
+
+        for (int t = 0; t < TB; ++t) {
+            int32_t * out = d_cands + (size_t) t * (size_t) n_cands + chunk * Q1S_V2_TOP_PER_CHUNK;
+            for (int rnd = 0; rnd < Q1S_V2_TOP_PER_CHUNK; ++rnd) {
+                float mv = sc[t][0];
+                int   mi = 2 * tid;
+#pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    const int pass = j >> 1;
+                    const int side = j & 1;
+                    const int id   = 2 * (tid + pass * Q1S_THREADS) + side;
+                    const float v  = sc[t][j];
+                    if (v > mv || (v == mv && id < mi)) {
+                        mv = v;
+                        mi = id;
+                    }
+                }
+                q1s_wave_argmax(mv, mi);
+                if (lane == 0) {
+                    s_bv[wave] = mv;
+                    s_bi[wave] = mi;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    float gv = s_bv[0];
+                    int   gi = s_bi[0];
+#pragma unroll
+                    for (int w = 1; w < Q1S_WAVES_PER_WG; ++w) {
+                        if (s_bv[w] > gv || (s_bv[w] == gv && s_bi[w] < gi)) {
+                            gv = s_bv[w];
+                            gi = s_bi[w];
+                        }
+                    }
+                    s_win_i  = gi;
+                    out[rnd] = r_base + gi;
+                }
+                __syncthreads();
+                const int wi = s_win_i;
+                const int wp = wi >> 1;
+                if ((wp & (Q1S_THREADS - 1)) == tid) {
+                    const int slot = (wp >> 8) * 2 + (wi & 1);
+                    sc[t][slot] = -1e30f;
+                }
+            }
+        }
     }
 }
 
-// Stage 2: exact Q8_0 dot product on shortlisted rows only (1 wave per candidate).
+// ============================================================================
+// 2-Stage MALL-resident Q1S (512 + 1024): Stage 1 is 16 MiB signs + 1 MiB scales
+// ============================================================================
+static __global__ void __launch_bounds__(256) q1s_build_s2_q8_0_kernel(
+        const block_q8_0 * __restrict__ w,
+        const int32_t * __restrict__ d_col_idx,
+        uint32_t * __restrict__ d_signs_s2,
+        float * __restrict__ d_scales_s2,
+        int N, int n_blocks_row) {
+    const int r = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (r >= N) return;
+
+    const block_q8_0 * row = w + (size_t) r * (size_t) n_blocks_row;
+    uint32_t * out_s = d_signs_s2 + (size_t) r * (size_t) Q1S_2S_W2;
+    float abs_sum = 0.0f;
+    int last_b = -1;
+    float d = 0.0f;
+    block_q8_0 blk;
+
+    for (int wi = 0; wi < Q1S_2S_W2; ++wi) {
+        const int cbase = wi * 32;
+        uint32_t m = 0u;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int c = d_col_idx[cbase + j];
+            const int b = c >> 5;
+            const int q = c & 31;
+            if (b != last_b) {
+                blk = row[b];
+                d = fabsf(__half2float(*(const half *) &blk.d));
+                last_b = b;
+            }
+            const int32_t qv = (int32_t) blk.qs[q];
+            if (qv >= 0) { m |= (1u << j); abs_sum += d * (float) qv; }
+            else         { abs_sum -= d * (float) qv; }
+        }
+        out_s[wi] = m;
+    }
+    d_scales_s2[r] = abs_sum * (1.0f / (float) Q1S_2S_K2);
+}
+
+// Helper: populate 4-bit sign-dot LUT for 16 or 32 words from gathered x columns.
+template <int NW>
+__device__ __forceinline__ void q1s_build_lut(
+        _Float16 s_lut[NW][8][16],
+        const int32_t * __restrict__ d_col_idx,
+        const float * __restrict__ x,
+        float inv_m,
+        int tid) {
+    constexpr int TOTAL_GROUPS = NW * 8;
+    for (int g = tid; g < TOTAL_GROUPS; g += Q1S_THREADS) {
+        const int w  = g >> 3;
+        const int k  = g & 7;
+        const int cb = g * 4;
+        const float x0 = x[d_col_idx[cb + 0]] * inv_m;
+        const float x1 = x[d_col_idx[cb + 1]] * inv_m;
+        const float x2 = x[d_col_idx[cb + 2]] * inv_m;
+        const float x3 = x[d_col_idx[cb + 3]] * inv_m;
+        const float s0 = x0 + x1;
+        const float d0 = x0 - x1;
+        const float s1 = x2 + x3;
+        const float d1 = x2 - x3;
+        s_lut[w][k][ 0] = (_Float16) (-s0 - s1);
+        s_lut[w][k][ 1] = (_Float16) ( d0 - s1);
+        s_lut[w][k][ 2] = (_Float16) (-d0 - s1);
+        s_lut[w][k][ 3] = (_Float16) ( s0 - s1);
+        s_lut[w][k][ 4] = (_Float16) (-s0 + d1);
+        s_lut[w][k][ 5] = (_Float16) ( d0 + d1);
+        s_lut[w][k][ 6] = (_Float16) (-d0 + d1);
+        s_lut[w][k][ 7] = (_Float16) ( s0 + d1);
+        s_lut[w][k][ 8] = (_Float16) (-s0 - d1);
+        s_lut[w][k][ 9] = (_Float16) ( d0 - d1);
+        s_lut[w][k][10] = (_Float16) (-d0 - d1);
+        s_lut[w][k][11] = (_Float16) ( s0 - d1);
+        s_lut[w][k][12] = (_Float16) (-s0 + s1);
+        s_lut[w][k][13] = (_Float16) ( d0 + s1);
+        s_lut[w][k][14] = (_Float16) (-d0 + s1);
+        s_lut[w][k][15] = (_Float16) ( s0 + s1);
+    }
+}
+
+// 2-Stage Stage 1 (T = 1): 16 MiB signs + 1 MiB scales (MALL-resident), zero-syncthreads wave-local top-8.
+static __global__ void __launch_bounds__(Q1S_THREADS) q1s_2stage_s1_kernel(
+        const uint2 * __restrict__ d_signs_s1,
+        const int32_t * __restrict__ d_col_idx_s1,
+        const float * __restrict__ d_scales_s1,
+        const float * __restrict__ x,
+        int32_t * __restrict__ d_cands_s1,
+        float * __restrict__ d_scores_s1,
+        int N, int n_chunks) {
+    __shared__ _Float16 s_lut[Q1S_2S_W1][8][16];
+    __shared__ float    s_wmax[Q1S_WAVES_PER_WG];
+    __shared__ float    s_m1;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    float local_max = 0.0f;
+    for (int i = tid; i < Q1S_2S_K1; i += Q1S_THREADS) {
+        local_max = fmaxf(local_max, fabsf(x[d_col_idx_s1[i]]));
+    }
+    local_max = q1s_wave_max(local_max);
+    if (lane == 0) s_wmax[wave] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0f;
+#pragma unroll
+        for (int w = 0; w < Q1S_WAVES_PER_WG; ++w) m = fmaxf(m, s_wmax[w]);
+        s_m1 = m;
+    }
+    __syncthreads();
+    const float m1     = s_m1;
+    const float inv_m1 = (m1 > 1e-12f) ? (1.0f / m1) : 0.0f;
+    q1s_build_lut<Q1S_2S_W1>(s_lut, d_col_idx_s1, x, inv_m1, tid);
+    __syncthreads();
+
+    for (int chunk = (int) blockIdx.x; chunk < n_chunks; chunk += (int) gridDim.x) {
+        const uint2 * chunk_signs = d_signs_s1 + (size_t) chunk * (size_t) Q1S_2S_W1 * (size_t) Q1S_V2_CHUNK_PAIRS;
+        const int r_base = chunk * Q1S_V2_CHUNK_ROWS;
+        float sc[8];
+
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int p = tid + pass * Q1S_THREADS;
+            const uint2 * col_ptr = chunk_signs + p;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+#pragma unroll 4
+            for (int w = 0; w < Q1S_2S_W1; ++w) {
+                const uint2 bits = col_ptr[(size_t) w * (size_t) Q1S_V2_CHUNK_PAIRS];
+                const uint32_t b0 = bits.x;
+                const uint32_t b1 = bits.y;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t sh = k * 4;
+                    acc0 += (float) s_lut[w][k][(b0 >> sh) & 0xFu];
+                    acc1 += (float) s_lut[w][k][(b1 >> sh) & 0xFu];
+                }
+            }
+            const int r0 = r_base + 2 * p;
+            const int r1 = r0 + 1;
+            sc[2 * pass + 0] = (r0 < N) ? (acc0 * (m1 * d_scales_s1[r0])) : -1e30f;
+            sc[2 * pass + 1] = (r1 < N) ? (acc1 * (m1 * d_scales_s1[r1])) : -1e30f;
+        }
+
+        const int out_base = chunk * (Q1S_WAVES_PER_WG * Q1S_2S_TOP_PER_WAVE) + wave * Q1S_2S_TOP_PER_WAVE;
+        for (int rnd = 0; rnd < Q1S_2S_TOP_PER_WAVE; ++rnd) {
+            float mv = sc[0];
+            int   mi = 2 * tid;
+#pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                const int pass = j >> 1;
+                const int side = j & 1;
+                const int id   = 2 * (tid + pass * Q1S_THREADS) + side;
+                if (sc[j] > mv || (sc[j] == mv && id < mi)) {
+                    mv = sc[j];
+                    mi = id;
+                }
+            }
+            q1s_wave_argmax(mv, mi);
+            if (lane == 0) {
+                d_cands_s1[out_base + rnd]  = r_base + mi;
+                d_scores_s1[out_base + rnd] = mv;
+            }
+            const int wp = mi >> 1;
+            if ((wp & (Q1S_THREADS - 1)) == tid) {
+                const int slot = (wp >> 8) * 2 + (mi & 1);
+                sc[slot] = -1e30f;
+            }
+        }
+    }
+}
+
+// 2-Stage Stage 1 Batched (TB = 2..4): reads 16 MiB MALL-resident signs ONCE across all TB tokens.
+template <int TB>
+static __global__ void __launch_bounds__(Q1S_THREADS) q1s_2stage_s1_batched_kernel(
+        const uint2 * __restrict__ d_signs_s1,
+        const int32_t * __restrict__ d_col_idx_s1,
+        const float * __restrict__ d_scales_s1,
+        const float * __restrict__ x,
+        int32_t * __restrict__ d_cands_s1,
+        float * __restrict__ d_scores_s1,
+        int N, int n_chunks, int n_cands_s1, int K) {
+    __shared__ _Float16 s_lut[TB][Q1S_2S_W1][8][16];
+    __shared__ float    s_wmax[Q1S_WAVES_PER_WG];
+    __shared__ float    s_m1[TB];
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int t = 0; t < TB; ++t) {
+        const float * xt = x + (size_t) t * (size_t) K;
+        float local_max = 0.0f;
+        for (int i = tid; i < Q1S_2S_K1; i += Q1S_THREADS) {
+            local_max = fmaxf(local_max, fabsf(xt[d_col_idx_s1[i]]));
+        }
+        local_max = q1s_wave_max(local_max);
+        if (lane == 0) s_wmax[wave] = local_max;
+        __syncthreads();
+        if (tid == 0) {
+            float m = 0.0f;
+#pragma unroll
+            for (int w = 0; w < Q1S_WAVES_PER_WG; ++w) m = fmaxf(m, s_wmax[w]);
+            s_m1[t] = m;
+        }
+        __syncthreads();
+        const float inv_m = (s_m1[t] > 1e-12f) ? (1.0f / s_m1[t]) : 0.0f;
+        q1s_build_lut<Q1S_2S_W1>(s_lut[t], d_col_idx_s1, xt, inv_m, tid);
+    }
+    __syncthreads();
+
+    for (int chunk = (int) blockIdx.x; chunk < n_chunks; chunk += (int) gridDim.x) {
+        const uint2 * chunk_signs = d_signs_s1 + (size_t) chunk * (size_t) Q1S_2S_W1 * (size_t) Q1S_V2_CHUNK_PAIRS;
+        const int r_base = chunk * Q1S_V2_CHUNK_ROWS;
+        float sc[TB][8];
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sc[t][j] = 0.0f;
+        }
+
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int p = tid + pass * Q1S_THREADS;
+            const uint2 * col_ptr = chunk_signs + p;
+#pragma unroll 4
+            for (int w = 0; w < Q1S_2S_W1; ++w) {
+                const uint2 bits = col_ptr[(size_t) w * (size_t) Q1S_V2_CHUNK_PAIRS];
+                const uint32_t b0 = bits.x;
+                const uint32_t b1 = bits.y;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t sh = k * 4;
+                    const uint32_t n0 = (b0 >> sh) & 0xFu;
+                    const uint32_t n1 = (b1 >> sh) & 0xFu;
+#pragma unroll
+                    for (int t = 0; t < TB; ++t) {
+                        sc[t][2 * pass + 0] += (float) s_lut[t][w][k][n0];
+                        sc[t][2 * pass + 1] += (float) s_lut[t][w][k][n1];
+                    }
+                }
+            }
+            const int r0 = r_base + 2 * p;
+            const int r1 = r0 + 1;
+            const float sr0 = (r0 < N) ? d_scales_s1[r0] : 0.0f;
+            const float sr1 = (r1 < N) ? d_scales_s1[r1] : 0.0f;
+#pragma unroll
+            for (int t = 0; t < TB; ++t) {
+                sc[t][2 * pass + 0] = (r0 < N) ? (sc[t][2 * pass + 0] * (s_m1[t] * sr0)) : -1e30f;
+                sc[t][2 * pass + 1] = (r1 < N) ? (sc[t][2 * pass + 1] * (s_m1[t] * sr1)) : -1e30f;
+            }
+        }
+
+        const int out_off = chunk * (Q1S_WAVES_PER_WG * Q1S_2S_TOP_PER_WAVE) + wave * Q1S_2S_TOP_PER_WAVE;
+        for (int t = 0; t < TB; ++t) {
+            int32_t * c_out = d_cands_s1 + (size_t) t * (size_t) n_cands_s1 + out_off;
+            float   * s_out = d_scores_s1 + (size_t) t * (size_t) n_cands_s1 + out_off;
+            for (int rnd = 0; rnd < Q1S_2S_TOP_PER_WAVE; ++rnd) {
+                float mv = sc[t][0];
+                int   mi = 2 * tid;
+#pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    const int pass = j >> 1;
+                    const int side = j & 1;
+                    const int id   = 2 * (tid + pass * Q1S_THREADS) + side;
+                    if (sc[t][j] > mv || (sc[t][j] == mv && id < mi)) {
+                        mv = sc[t][j];
+                        mi = id;
+                    }
+                }
+                q1s_wave_argmax(mv, mi);
+                if (lane == 0) {
+                    c_out[rnd] = r_base + mi;
+                    s_out[rnd] = mv;
+                }
+                const int wp = mi >> 1;
+                if ((wp & (Q1S_THREADS - 1)) == tid) {
+                    const int slot = (wp >> 8) * 2 + (mi & 1);
+                    sc[t][slot] = -1e30f;
+                }
+            }
+        }
+    }
+}
+
+// 2-Stage Stage 2: refine 8,192 Stage-1 candidates with 1024 extra columns -> 1,024 final candidates.
+static __global__ void __launch_bounds__(Q1S_THREADS) q1s_2stage_s2_kernel(
+        const uint32_t * __restrict__ d_signs_s2,
+        const int32_t * __restrict__ d_col_idx_s2,
+        const float * __restrict__ d_scales_s2,
+        const float * __restrict__ x,
+        const int32_t * __restrict__ d_cands_s1,
+        const float * __restrict__ d_scores_s1,
+        int32_t * __restrict__ d_cands,
+        int N, int n_cands_s1, int n_cands, int K) {
+    __shared__ _Float16 s_lut[Q1S_2S_W2][8][16];
+    __shared__ float    s_wmax[Q1S_WAVES_PER_WG];
+    __shared__ float    s_m2;
+
+    const int t    = (int) blockIdx.y;
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const float * xt = x + (size_t) t * (size_t) K;
+
+    float local_max = 0.0f;
+    for (int i = tid; i < Q1S_2S_K2; i += Q1S_THREADS) {
+        local_max = fmaxf(local_max, fabsf(xt[d_col_idx_s2[i]]));
+    }
+    local_max = q1s_wave_max(local_max);
+    if (lane == 0) s_wmax[wave] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0f;
+#pragma unroll
+        for (int w = 0; w < Q1S_WAVES_PER_WG; ++w) m = fmaxf(m, s_wmax[w]);
+        s_m2 = m;
+    }
+    __syncthreads();
+    const float m2     = s_m2;
+    const float inv_m2 = (m2 > 1e-12f) ? (1.0f / m2) : 0.0f;
+    q1s_build_lut<Q1S_2S_W2>(s_lut, d_col_idx_s2, xt, inv_m2, tid);
+    __syncthreads();
+
+    const int32_t * c_in = d_cands_s1  + (size_t) t * (size_t) n_cands_s1;
+    const float   * s_in = d_scores_s1 + (size_t) t * (size_t) n_cands_s1;
+    const int stride = (int) gridDim.x * Q1S_THREADS;
+
+    float best_v = -1e30f;
+    int   best_r = -1;
+    int   best_c = -1;
+    // Transpose cid across Stage-2 blocks so hot vocab chunks (e.g. chunk 0) are spread evenly
+    // across all 32 blocks x 8 waves instead of starving inside a single top-4 wave.
+    for (int base = 0; base < n_cands_s1; base += stride) {
+        const int cid = base + tid * (int) gridDim.x + (int) blockIdx.x;
+        if (cid >= n_cands_s1) continue;
+        const int r = c_in[cid];
+        if (r < 0 || r >= N) continue;
+        const uint32_t * row_s = d_signs_s2 + (size_t) r * (size_t) Q1S_2S_W2;
+        float acc2 = 0.0f;
+#pragma unroll 4
+        for (int w = 0; w < Q1S_2S_W2; ++w) {
+            const uint32_t b = row_s[w];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc2 += (float) s_lut[w][k][(b >> (k * 4)) & 0xFu];
+            }
+        }
+        const float tot = s_in[cid] + acc2 * (m2 * d_scales_s2[r]);
+        if (tot > best_v) {
+            best_v = tot;
+            best_r = r;
+            best_c = cid;
+        }
+    }
+
+    int32_t * out = d_cands + (size_t) t * (size_t) n_cands + ((int) blockIdx.x * Q1S_WAVES_PER_WG + wave) * Q1S_2S_FINAL_PER_WAVE;
+    for (int rnd = 0; rnd < Q1S_2S_FINAL_PER_WAVE; ++rnd) {
+        float mv = best_v;
+        int   mi = lane;
+        q1s_wave_argmax(mv, mi);
+        const int win_r = __shfl(best_r, mi, 32);
+        if (lane == 0) {
+            out[rnd] = win_r;
+        }
+        if (lane == mi) {
+            best_v = -1e30f;
+            best_r = -1;
+        }
+        (void) best_c;
+    }
+}
+
+static __global__ void __launch_bounds__(256) q1s_fill_neginf_kernel(float * __restrict__ dst, int N) {
+    const int t = (int) blockIdx.y;
+    float * row_dst = dst + (size_t) t * (size_t) N;
+    const int idx = ((int) blockIdx.x * 256 + (int) threadIdx.x) * 4;
+    if (idx + 4 <= N) {
+        *(float4 *) (row_dst + idx) = make_float4(-1e9f, -1e9f, -1e9f, -1e9f);
+    } else {
+        for (int i = idx; i < N; ++i) row_dst[i] = -1e9f;
+    }
+}
+
+// Stage 2: exact Q8_0 dot product on shortlisted rows only (1 wave per candidate, blockIdx.y = token).
 static __global__ void __launch_bounds__(256) q1s_rescore_q8_0_kernel(
         const block_q8_0 * __restrict__ w,
         const float * __restrict__ x,
         const int32_t * __restrict__ d_cands,
         float * __restrict__ dst,
-        int n_cands, int n_blocks_row, int N) {
+        int n_cands, int n_blocks_row, int N, int K) {
+    const int t    = (int) blockIdx.y;
     const int wave = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
     const int cid  = (int) blockIdx.x * 8 + wave;
     if (cid >= n_cands) return;
 
-    const int row = d_cands[cid];
+    const int row = d_cands[(size_t) t * (size_t) n_cands + cid];
     if (row < 0 || row >= N) return;
 
+    const float * xt = x + (size_t) t * (size_t) K;
     const block_q8_0 * row_w = w + (size_t) row * (size_t) n_blocks_row;
     float sum = 0.0f;
     for (int b = lane; b < n_blocks_row; b += 32) {
         const block_q8_0 blk = row_w[b];
         const float d = __half2float(*(const half *) &blk.d);
-        const float * xb = x + b * 32;
+        const float * xb = xt + b * 32;
         float bsum = 0.0f;
 #pragma unroll
         for (int j = 0; j < 32; j += 4) {
@@ -550,7 +1132,7 @@ static __global__ void __launch_bounds__(256) q1s_rescore_q8_0_kernel(
     }
     sum = q1s_wave_sum(sum);
     if (lane == 0) {
-        dst[row] = sum;
+        dst[(size_t) t * (size_t) N + row] = sum;
     }
 }
 
@@ -623,17 +1205,81 @@ void ggml_cuda_q1s_head_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
 
     ggml_cuda_set_device(ctx.device);
     const bool use_v2 = q1s_v2_env();
+    const bool use_2stage = use_v2 && q1s_2stage_env() && K >= (Q1S_2S_K1 + Q1S_2S_K2);
     q1s_head_entry e;
-    e.device   = ctx.device;
-    e.v2       = use_v2;
-    e.N        = N;
-    e.K        = K;
-    e.K_sketch = K_sketch;
-    e.n_words  = n_words;
+    e.device    = ctx.device;
+    e.v2        = use_v2;
+    e.two_stage = use_2stage;
+    e.N         = N;
+    e.K         = K;
+    e.K_sketch  = use_2stage ? (Q1S_2S_K1 + Q1S_2S_K2) : K_sketch;
+    e.n_words   = use_2stage ? Q1S_2S_W1 : n_words;
 
     size_t total_bytes = 0;
     const int64_t t0 = ggml_time_us();
-    if (use_v2) {
+    if (use_2stage) {
+        const int n_chunks   = (N + Q1S_V2_CHUNK_ROWS - 1) / Q1S_V2_CHUNK_ROWS;
+        const int n_cands_s1 = n_chunks * Q1S_WAVES_PER_WG * Q1S_2S_TOP_PER_WAVE;
+        const int n_cands    = Q1S_2S_S2_GRID * Q1S_WAVES_PER_WG * Q1S_2S_FINAL_PER_WAVE;
+        e.n_chunks   = n_chunks;
+        e.n_cands_s1 = n_cands_s1;
+        e.n_cands    = n_cands;
+
+        const size_t s1_signs_bytes  = (size_t) n_chunks * (size_t) Q1S_2S_W1 * (size_t) Q1S_V2_CHUNK_PAIRS * sizeof(uint2);
+        const size_t s2_signs_bytes  = (size_t) N * (size_t) Q1S_2S_W2 * sizeof(uint32_t);
+        const size_t col1_bytes      = (size_t) Q1S_2S_K1 * sizeof(int32_t);
+        const size_t col2_bytes      = (size_t) Q1S_2S_K2 * sizeof(int32_t);
+        const size_t scales_bytes    = (size_t) N * sizeof(float);
+        const size_t cands_s1_bytes  = (size_t) Q1S_MAX_T * (size_t) n_cands_s1 * sizeof(int32_t);
+        const size_t scores_s1_bytes = (size_t) Q1S_MAX_T * (size_t) n_cands_s1 * sizeof(float);
+        const size_t cands_bytes     = (size_t) Q1S_MAX_T * (size_t) n_cands * sizeof(int32_t);
+        total_bytes = s1_signs_bytes + s2_signs_bytes + col1_bytes + col2_bytes + 2 * scales_bytes + cands_s1_bytes + scores_s1_bytes + cands_bytes;
+
+        float * d_energy = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_energy, (size_t) K * sizeof(float)));
+        q1s_col_energy_q8_0_kernel<<<K / 32, 256, 0, ctx.stream()>>>(
+            (const block_q8_0 *) w->data, d_energy, N, K / 32);
+        CUDA_CHECK(cudaGetLastError());
+
+        std::vector<float> h_energy(K);
+        CUDA_CHECK(cudaMemcpyAsync(h_energy.data(), d_energy, (size_t) K * sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        CUDA_CHECK(cudaFree(d_energy));
+
+        std::vector<int32_t> order(K);
+        for (int i = 0; i < K; ++i) order[i] = i;
+        std::nth_element(order.begin(), order.begin() + (Q1S_2S_K1 + Q1S_2S_K2), order.end(),
+            [&](int32_t a, int32_t b) {
+                return h_energy[a] > h_energy[b] || (h_energy[a] == h_energy[b] && a < b);
+            });
+        std::nth_element(order.begin(), order.begin() + Q1S_2S_K1, order.begin() + (Q1S_2S_K1 + Q1S_2S_K2),
+            [&](int32_t a, int32_t b) {
+                return h_energy[a] > h_energy[b] || (h_energy[a] == h_energy[b] && a < b);
+            });
+        std::vector<int32_t> col1(order.begin(), order.begin() + Q1S_2S_K1);
+        std::vector<int32_t> col2(order.begin() + Q1S_2S_K1, order.begin() + (Q1S_2S_K1 + Q1S_2S_K2));
+        std::sort(col1.begin(), col1.end());
+        std::sort(col2.begin(), col2.end());
+
+        CUDA_CHECK(cudaMalloc(&e.d_col_idx_s1, col1_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_col_idx_s2, col2_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_signs_s1,   s1_signs_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_signs_s2,   s2_signs_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_scales_s1,  scales_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_scales_s2,  scales_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_cands_s1,   cands_s1_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_scores_s1,  scores_s1_bytes));
+        CUDA_CHECK(cudaMalloc(&e.d_cands,      cands_bytes));
+
+        CUDA_CHECK(cudaMemcpyAsync(e.d_col_idx_s1, col1.data(), col1_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(e.d_col_idx_s2, col2.data(), col2_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+        q1s_build_v2_q8_0_kernel<<<n_chunks * 4, 256, 0, ctx.stream()>>>(
+            (const block_q8_0 *) w->data, e.d_col_idx_s1, e.d_signs_s1, e.d_scales_s1, N, K / 32, Q1S_2S_W1, Q1S_2S_K1);
+        q1s_build_s2_q8_0_kernel<<<(N + 255) / 256, 256, 0, ctx.stream()>>>(
+            (const block_q8_0 *) w->data, e.d_col_idx_s2, e.d_signs_s2, e.d_scales_s2, N, K / 32);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    } else if (use_v2) {
         const int n_chunks = (N + Q1S_V2_CHUNK_ROWS - 1) / Q1S_V2_CHUNK_ROWS;
         const int n_cands  = n_chunks * Q1S_V2_TOP_PER_CHUNK;
         e.n_chunks = n_chunks;
@@ -642,7 +1288,7 @@ void ggml_cuda_q1s_head_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         const size_t signs_bytes   = (size_t) n_chunks * (size_t) n_words * (size_t) Q1S_V2_CHUNK_PAIRS * sizeof(uint2);
         const size_t col_idx_bytes = (size_t) K_sketch * sizeof(int32_t);
         const size_t scales_bytes  = (size_t) N * sizeof(float);
-        const size_t cands_bytes   = (size_t) n_cands * sizeof(int32_t);
+        const size_t cands_bytes   = (size_t) Q1S_MAX_T * (size_t) n_cands * sizeof(int32_t);
         total_bytes = signs_bytes + col_idx_bytes + scales_bytes + cands_bytes;
 
         float * d_energy = nullptr;
@@ -679,7 +1325,7 @@ void ggml_cuda_q1s_head_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         e.n_cands = Q1S_MAX_CANDS;
         const size_t signs_bytes  = (size_t) N * (size_t) n_words * sizeof(uint32_t);
         const size_t scales_bytes = (size_t) N * sizeof(float);
-        const size_t cands_bytes  = (size_t) Q1S_MAX_CANDS * sizeof(int32_t);
+        const size_t cands_bytes  = (size_t) Q1S_MAX_T * (size_t) Q1S_MAX_CANDS * sizeof(int32_t);
         total_bytes = signs_bytes + scales_bytes + cands_bytes;
 
         CUDA_CHECK(cudaMalloc(&e.d_signs,  signs_bytes));
@@ -697,8 +1343,17 @@ void ggml_cuda_q1s_head_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         std::lock_guard<std::mutex> lock(g_q1s_mutex);
         g_q1s_heads[w->data] = e;
     }
-    fprintf(stderr, "Q1S_HEAD built: v%d N=%d K=%d K_sketch=%d (%.1f MiB, cands=%d, %.1f ms)\n",
-            use_v2 ? 2 : 1, N, K, K_sketch, total_bytes / (1024.0 * 1024.0), e.n_cands, ms);
+    if (use_2stage) {
+        fprintf(stderr, "Q1S_HEAD built: 2stage N=%d K=%d (s1=%d %.1f MiB, s2=%d %.1f MiB, cands=%d->%d, %.1f ms)\n",
+                N, K, Q1S_2S_K1,
+                ((size_t) e.n_chunks * Q1S_2S_W1 * Q1S_V2_CHUNK_PAIRS * sizeof(uint2) + (size_t) N * sizeof(float)) / (1024.0 * 1024.0),
+                Q1S_2S_K2,
+                ((size_t) N * Q1S_2S_W2 * sizeof(uint32_t) + (size_t) N * sizeof(float)) / (1024.0 * 1024.0),
+                e.n_cands_s1, e.n_cands, ms);
+    } else {
+        fprintf(stderr, "Q1S_HEAD built: v%d N=%d K=%d K_sketch=%d (%.1f MiB, cands=%d, %.1f ms)\n",
+                use_v2 ? 2 : 1, N, K, K_sketch, total_bytes / (1024.0 * 1024.0), e.n_cands, ms);
+    }
 }
 
 bool ggml_cuda_mul_mat_q1s_head(ggml_backend_cuda_context & ctx,
@@ -707,7 +1362,8 @@ bool ggml_cuda_mul_mat_q1s_head(ggml_backend_cuda_context & ctx,
                                   ggml_tensor * dst) {
     if (!ggml_cuda_q1s_head_enabled() || !src0 || !src1 || !dst) return false;
     if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
-    if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    const int T = (int) src1->ne[1];
+    if (T < 1 || T > Q1S_MAX_T || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 
     q1s_head_entry e;
@@ -718,19 +1374,86 @@ bool ggml_cuda_mul_mat_q1s_head(ggml_backend_cuda_context & ctx,
         e = it->second;
     }
     if (e.device != ctx.device || e.N != (int) src0->ne[1] || e.K != (int) src0->ne[0]) return false;
+    if (T >= 2 && !e.v2) return false;
 
     cudaStream_t stream = ctx.stream();
     const float * x = (const float *) src1->data;
     float * out = (float *) dst->data;
 
-    if (e.v2) {
+    if (e.two_stage) {
         const int grid = std::min(Q1S_V2_GRID, e.n_chunks);
-        switch (e.n_words) {
-            case 32: q1s_shortlist_v2_kernel<32><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, x, e.d_cands, e.N, e.n_chunks); break;
-            case 48: q1s_shortlist_v2_kernel<48><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, x, e.d_cands, e.N, e.n_chunks); break;
-            case 64: q1s_shortlist_v2_kernel<64><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, x, e.d_cands, e.N, e.n_chunks); break;
-            case 96: q1s_shortlist_v2_kernel<96><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, x, e.d_cands, e.N, e.n_chunks); break;
-            default: return false;
+        if (T == 1) {
+            q1s_2stage_s1_kernel<<<grid, Q1S_THREADS, 0, stream>>>(
+                e.d_signs_s1, e.d_col_idx_s1, e.d_scales_s1, x, e.d_cands_s1, e.d_scores_s1, e.N, e.n_chunks);
+        } else {
+            for (int t_off = 0; t_off < T; ) {
+                const int tb = std::min(4, T - t_off);
+                const float * xt = x + (size_t) t_off * (size_t) e.K;
+                int32_t * dc1 = e.d_cands_s1  + (size_t) t_off * (size_t) e.n_cands_s1;
+                float   * ds1 = e.d_scores_s1 + (size_t) t_off * (size_t) e.n_cands_s1;
+                switch (tb) {
+                    case 1: q1s_2stage_s1_kernel<<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_s1, e.d_col_idx_s1, e.d_scales_s1, xt, dc1, ds1, e.N, e.n_chunks); break;
+                    case 2: q1s_2stage_s1_batched_kernel<2><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_s1, e.d_col_idx_s1, e.d_scales_s1, xt, dc1, ds1, e.N, e.n_chunks, e.n_cands_s1, e.K); break;
+                    case 3: q1s_2stage_s1_batched_kernel<3><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_s1, e.d_col_idx_s1, e.d_scales_s1, xt, dc1, ds1, e.N, e.n_chunks, e.n_cands_s1, e.K); break;
+                    case 4: q1s_2stage_s1_batched_kernel<4><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_s1, e.d_col_idx_s1, e.d_scales_s1, xt, dc1, ds1, e.N, e.n_chunks, e.n_cands_s1, e.K); break;
+                }
+                t_off += tb;
+            }
+        }
+        q1s_2stage_s2_kernel<<<dim3(Q1S_2S_S2_GRID, T), Q1S_THREADS, 0, stream>>>(
+            e.d_signs_s2, e.d_col_idx_s2, e.d_scales_s2, x, e.d_cands_s1, e.d_scores_s1, e.d_cands, e.N, e.n_cands_s1, e.n_cands, e.K);
+    } else if (e.v2) {
+        const int grid = std::min(Q1S_V2_GRID, e.n_chunks);
+        auto launch_v2_1 = [&](const float * xt, int32_t * dc) {
+            switch (e.n_words) {
+                case 32: q1s_shortlist_v2_kernel<32><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks); return true;
+                case 48: q1s_shortlist_v2_kernel<48><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks); return true;
+                case 64: q1s_shortlist_v2_kernel<64><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks); return true;
+                case 96: q1s_shortlist_v2_kernel<96><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks); return true;
+                default: return false;
+            }
+        };
+        auto launch_v2_b = [&](int tb, const float * xt, int32_t * dc) {
+            if (tb == 2) {
+                switch (e.n_words) {
+                    case 32: q1s_shortlist_v2_batched_kernel<32, 2><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 48: q1s_shortlist_v2_batched_kernel<48, 2><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 64: q1s_shortlist_v2_batched_kernel<64, 2><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 96: q1s_shortlist_v2_batched_kernel<96, 2><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    default: return false;
+                }
+            } else if (tb == 3) {
+                switch (e.n_words) {
+                    case 32: q1s_shortlist_v2_batched_kernel<32, 3><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 48: q1s_shortlist_v2_batched_kernel<48, 3><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 64: q1s_shortlist_v2_batched_kernel<64, 3><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 96: q1s_shortlist_v2_batched_kernel<96, 3><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    default: return false;
+                }
+            } else {
+                switch (e.n_words) {
+                    case 32: q1s_shortlist_v2_batched_kernel<32, 4><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 48: q1s_shortlist_v2_batched_kernel<48, 4><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 64: q1s_shortlist_v2_batched_kernel<64, 4><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    case 96: q1s_shortlist_v2_batched_kernel<96, 4><<<grid, Q1S_THREADS, 0, stream>>>(e.d_signs_pair, e.d_col_idx, e.d_scales, xt, dc, e.N, e.n_chunks, e.n_cands, e.K); return true;
+                    default: return false;
+                }
+            }
+        };
+        if (T == 1) {
+            if (!launch_v2_1(x, e.d_cands)) return false;
+        } else {
+            for (int t_off = 0; t_off < T; ) {
+                const int tb = std::min(4, T - t_off);
+                const float * xt = x + (size_t) t_off * (size_t) e.K;
+                int32_t * dc = e.d_cands + (size_t) t_off * (size_t) e.n_cands;
+                if (tb == 1) {
+                    if (!launch_v2_1(xt, dc)) return false;
+                } else {
+                    if (!launch_v2_b(tb, xt, dc)) return false;
+                }
+                t_off += tb;
+            }
         }
     } else {
         switch (e.n_words) {
@@ -741,14 +1464,25 @@ bool ggml_cuda_mul_mat_q1s_head(ggml_backend_cuda_context & ctx,
             default: return false;
         }
     }
-    q1s_fill_neginf_kernel<<<((e.N + 3) / 4 + 255) / 256, 256, 0, stream>>>(out, e.N);
-    q1s_rescore_q8_0_kernel<<<(e.n_cands + 7) / 8, 256, 0, stream>>>(
-        (const block_q8_0 *) src0->data, x, e.d_cands, out, e.n_cands, e.K / 32, e.N);
+    q1s_fill_neginf_kernel<<<dim3(((e.N + 3) / 4 + 255) / 256, T), 256, 0, stream>>>(out, e.N);
+    q1s_rescore_q8_0_kernel<<<dim3((e.n_cands + 7) / 8, T), 256, 0, stream>>>(
+        (const block_q8_0 *) src0->data, x, e.d_cands, out, e.n_cands, e.K / 32, e.N, e.K);
     CUDA_CHECK(cudaGetLastError());
 
     static const bool do_check = getenv("STRIX_Q1S_CHECK") && atoi(getenv("STRIX_Q1S_CHECK")) != 0;
     static int checked = 0;
-    if (do_check && checked < 16) {
+    if (do_check && T == 1 && checked < 16) {
+#ifdef GGML_USE_HIP
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone) {
+            return true;
+        }
+#else
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            return true;
+        }
+#endif
         checked++;
         int * d_stats = nullptr;
         if (cudaMalloc(&d_stats, 3 * sizeof(int)) == cudaSuccess) {
@@ -781,6 +1515,14 @@ void ggml_cuda_q1s_head_release_buffer(const void * base, size_t size) {
                 if (e.d_col_idx)    cudaFree(e.d_col_idx);
                 if (e.d_scales)     cudaFree(e.d_scales);
                 if (e.d_cands)      cudaFree(e.d_cands);
+                if (e.d_signs_s1)   cudaFree(e.d_signs_s1);
+                if (e.d_signs_s2)   cudaFree(e.d_signs_s2);
+                if (e.d_col_idx_s1) cudaFree(e.d_col_idx_s1);
+                if (e.d_col_idx_s2) cudaFree(e.d_col_idx_s2);
+                if (e.d_scales_s1)  cudaFree(e.d_scales_s1);
+                if (e.d_scales_s2)  cudaFree(e.d_scales_s2);
+                if (e.d_cands_s1)   cudaFree(e.d_cands_s1);
+                if (e.d_scores_s1)  cudaFree(e.d_scores_s1);
             }
             it = g_q1s_heads.erase(it);
         } else {
@@ -799,6 +1541,14 @@ void ggml_cuda_q1s_head_release_all() {
             if (e.d_col_idx)    cudaFree(e.d_col_idx);
             if (e.d_scales)     cudaFree(e.d_scales);
             if (e.d_cands)      cudaFree(e.d_cands);
+            if (e.d_signs_s1)   cudaFree(e.d_signs_s1);
+            if (e.d_signs_s2)   cudaFree(e.d_signs_s2);
+            if (e.d_col_idx_s1) cudaFree(e.d_col_idx_s1);
+            if (e.d_col_idx_s2) cudaFree(e.d_col_idx_s2);
+            if (e.d_scales_s1)  cudaFree(e.d_scales_s1);
+            if (e.d_scales_s2)  cudaFree(e.d_scales_s2);
+            if (e.d_cands_s1)   cudaFree(e.d_cands_s1);
+            if (e.d_scores_s1)  cudaFree(e.d_scores_s1);
         }
     }
     g_q1s_heads.clear();

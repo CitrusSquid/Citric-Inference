@@ -49,6 +49,8 @@
     "noModel": "没有模型文件",
     "switchLabel": "运行模型",
     "switchNote": "会先卸载当前加载的模型",
+    "noFavourites": "暂无收藏模型",
+    "pickInLibrary": "在 模型 › 模型库 中星标模型",
     "update": "新版本",
     "updating": "正在更新 {{pct}}%",
     "updateTitle": "Citric Inference {{version}} 可以更新了"
@@ -61,11 +63,12 @@
   "tabs": {
     "models": "模型库",
     "configuration": "配置",
-    "logs": "日志",
+    "logs": "状态",
     "downloads": "下载"
   },
   "actions": {
     "load": "加载模型",
+    "loadShort": "加载",
     "unload": "卸载",
     "reload": "重新加载",
     "retry": "重试",
@@ -82,7 +85,7 @@
   "notice": {
     "loading": "正在加载 {{model}}…",
     "loaded": "{{model}} 已就绪",
-    "loadFailed": "模型加载失败，详情见「模型 › 日志」。",
+    "loadFailed": "模型加载失败，详情见「模型 › 状态」。",
     "saved": "设置已保存，下次加载模型时生效。",
     "savedRunning": "设置已保存，重新加载模型后生效。",
     "headMerged": "草稿头已与 shared 草稿合并：{{files}}。现在会优先使用它。",
@@ -161,7 +164,12 @@
     "dragToReorder": "拖动以排序或移动到其他分类",
     "dropHere": "将模型拖到此处",
     "categoryEmpty": "此分类下暂无模型。",
-    "categoryExists": "已存在同名分类。"
+    "categoryExists": "已存在同名分类。",
+    "favourites": "收藏",
+    "favouritesEmpty": "点击上方星标按钮以收藏常用模型。",
+    "editFavourites": "编辑收藏与默认模型",
+    "default": "默认",
+    "setDefault": "设为默认"
   },
   "config": {
     "noModel": "还没有可配置的模型。请先在「模型库」里添加模型文件夹。",
@@ -619,5 +627,56 @@
     "notInLibrary": "文件都已在本机，但不在模型库的文件夹里：请在 模型库 › 模型文件夹 中添加它所在的文件夹",
     "otherDownloads": "要下载其他版本，请在“下载选项”里选择；要下载别的模型，请在左侧搜索 Hugging Face。",
     "otherDownloadsSearch": "要下载别的模型，请在左侧搜索 Hugging Face，或粘贴仓库链接。"
+  },
+  "telemetry": {
+    "decode": "解码 (Decode)",
+    "prefill": "预填充 (PP)",
+    "context": "上下文窗口",
+    "used": "已用",
+    "remaining": "剩余",
+    "prompt": "提示",
+    "completion": "输出",
+    "compactNote": "达到 80% 时自动压缩（圆环刻度处）",
+    "send": "发送消息",
+    "sendWithCtx": "发送消息 · 已用上下文 {{pct}}%",
+    "stop": "停止生成",
+    "clearQueue": "清除 {{count}} 条排队消息",
+    "steerHint": "Ctrl+Enter 停止并引导"
+  },
+  "thinking": {
+    "verboseTitle": "实时显示思考流",
+    "verboseDesc": "生成开始后逐字实时显示模型的完整思考过程，便于随时观察和打断引导。",
+    "verboseOn": "实时思考流：开（点击切换为折叠）",
+    "verboseOff": "实时思考流：关（点击开启逐字显示）"
+  },
+  "preview": {
+    "title": "预览",
+    "openLabel": "预览 {{type}}{{num}}",
+    "tabPreview": "预览",
+    "tabCode": "代码",
+    "version": "产物版本",
+    "offline": "离线",
+    "reload": "重新加载预览",
+    "download": "下载文件",
+    "close": "关闭预览",
+    "empty": "在对话中选择 HTML 或 SVG 代码块即可离线预览。",
+    "backdrop": {
+      "light": "浅色",
+      "dark": "深色",
+      "checker": "网格"
+    },
+    "inspect": "检查并修复",
+    "inspectMode": "检查模式",
+    "modeOnce": "1 次",
+    "modeAuto": "自动 (3)",
+    "stopInspect": "停止 ({{pass}}/{{max}})",
+    "inspectVisionHint": "截图并附带控制台/布局诊断信息，让模型修复问题（本轮禁用联网工具）",
+    "inspectDiagOnlyHint": "发送控制台/布局诊断信息让模型修复问题（加载视觉投影可附加截图；本轮禁用联网工具）",
+    "looksGood": "检查通过：模型报告没有视觉或运行问题。",
+    "sendToChat": "将截图发送到聊天",
+    "sentToChat": "截图已附加到输入框",
+    "loopOn": "视觉预览循环（已开启）",
+    "loopOff": "视觉预览循环",
+    "loopHint": "允许模型直接编辑 HTML/SVG 并截图自查"
   }
 }

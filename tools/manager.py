@@ -2337,7 +2337,9 @@ def runtime_environment(cfg, model=None):
                 env['STRIX_MOE_VEC_MAX'] = '6'
                 if cfg.get('mtp'):
                     dm = min(int(cfg.get('draft_max') or 2), 2)
-                    env['STRIX_SPEC_DRAFT_BY_SLOTS_SAMPLED'] = ','.join(str(x) for x in (dm, min(dm, 2), min(dm, 1), min(dm, 1), 0))
+                    slots_table = ','.join(str(x) for x in (dm, min(dm, 1), 0))
+                    env['STRIX_SPEC_DRAFT_BY_SLOTS'] = slots_table
+                    env['STRIX_SPEC_DRAFT_BY_SLOTS_SAMPLED'] = slots_table
             if cfg.get('mtp'):
                 env.update(
                     STRIX_DRAFT_OUTPUT_IQ4XS='1',
